@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>配网录波分析 · RecWave</title>
+  <link rel="icon" type="image/x-icon" href="favicon.ico" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- 顶栏 -->
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
+          <rect x="1" y="1" width="38" height="38" rx="9" fill="#0f172a" stroke="#1e3a8a"/>
+          <path d="M5 21 C9 8, 12 8, 15 21 S20 34, 23 21 S28 8, 31 21 L35 21" fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round"/>
+          <circle cx="31" cy="21" r="2.6" fill="#fbbf24"/>
+        </svg>
+        <div class="brand-text">
+          <div class="brand-name">配网录波分析 <span class="brand-en">RecWave</span></div>
+          <div class="brand-sub">10kV 配电自动化终端 · COMTRADE 故障录波智能分析</div>
+        </div>
+      </div>
+      <div class="top-current" id="top-current">
+        <span class="muted">尚未打开录波文件</span>
+      </div>
+      <div class="top-actions">
+        <button class="btn ghost" id="btn-mapping" title="手动指定三相电压/电流与零序通道">通道映射</button>
+        <button class="btn ghost" id="btn-help" title="判据、阈值与文献依据">算法说明</button>
+        <button class="btn primary" id="btn-report" title="导出当前录波的分析报告（HTML）" disabled>导出报告</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- 左侧：文件工作区 -->
+      <aside class="sidebar" id="sidebar">
+        <div class="side-block dir-block">
+          <button class="btn block open-file-btn" id="btn-open-file" title="选择一个 .cfg 录波文件；其所在文件夹会自动载入为工作区，同目录其它录波一并列出并初判">
+            <svg viewBox="0 0 24 24" width="15" height="15"><path fill="currentColor" d="M6 2h7l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm7 1.5V8h4.5L13 3.5zM8 12h8v1.6H8V12zm0 3.2h8v1.6H8v-1.6zm0-6.4h3v1.6H8V8.8z"/></svg>
+            打开录波文件（.cfg）
+          </button>
+          <div class="dir-hint" id="dir-hint">选择任意 .cfg 后，其所在文件夹会自动作为工作区，同目录的全部录波一并列出并给出初判。</div>
+          <label class="chk small" style="margin-top:7px"><input type="checkbox" id="chk-recursive" /> 同时列出子文件夹中的录波</label>
+        </div>
+
+        <div class="side-block corr-block">
+          <div class="corr-head">
+            <span class="corr-title">电流接线校正</span>
+            <span class="corr-state" id="corr-state">未启用</span>
+          </div>
+          <label class="chk small"><input type="checkbox" id="corr-swap" /> IA ↔ IC 互换（相序接反）</label>
+          <label class="chk small"><input type="checkbox" id="corr-inv" /> 三相电流 &amp; 零序电流反 180°（极性接反）</label>
+          <div class="corr-row">
+            <button class="btn tiny" id="corr-preset" title="开关进线侧、出线侧安装与实际方向相反时的典型校正：IA↔IC 互换且电流反 180°">进出线接反（常用）</button>
+            <button class="btn tiny ghost" id="corr-clear">清除</button>
+          </div>
+          <div class="corr-hint">仅影响分析与初判结果，波形区仍显示原始采样。切换后自动重新分析工作区内全部文件。</div>
+        </div>
+
+        <div class="ws-head">
+          <div class="ws-title-row">
+            <span class="ws-title">文件工作区</span>
+            <span class="ws-count" id="ws-count">0 份</span>
+            <button class="btn tiny ghost" id="btn-export-summary" disabled title="导出工作区全部文件的初判汇总表 (CSV)">导出汇总</button>
+          </div>
+          <div class="ws-summary" id="ws-summary"></div>
+          <div class="ws-filter-row">
+            <input id="ws-search" type="text" placeholder="筛选文件名 / 装置 / 类型" spellcheck="false" />
+          </div>
+          <div class="ws-chips" id="ws-chips">
+            <button class="chip active" data-group="all">全部</button>
+            <button class="chip" data-group="ground">接地</button>
+            <button class="chip" data-group="short">短路</button>
+            <button class="chip" data-group="other">失压/扰动</button>
+            <button class="chip" data-group="normal">正常</button>
+          </div>
+        </div>
+        <div class="file-list" id="file-list">
+          <div class="empty-hint">点击上方「打开录波文件（.cfg）」，选择任意一个录波文件后，其所在文件夹会自动作为工作区，左侧列出该文件夹内全部录波及初步故障类型。</div>
+        </div>
+        <div class="ws-foot">
+          <span class="legend-dot g-ground"></span>接地
+          <span class="legend-dot g-short"></span>短路
+          <span class="legend-dot g-other"></span>其他
+          <span class="legend-dot g-normal"></span>正常
+        </div>
+      </aside>
+
+      <!-- 中间：波形区 -->
+      <section class="center" id="center">
+        <div class="infobar" id="infobar">
+          <div class="info-empty">打开一份录波后，这里显示装置、时标与诊断结论摘要</div>
+        </div>
+        <div class="wave-toolbar">
+          <div class="tb-group" role="group" aria-label="鼠标模式">
+            <button class="tb-btn active" id="mode-select" title="按住左键拖动框选区间进行测量（默认）">框选测量</button>
+            <button class="tb-btn" id="mode-pan" title="按住左键拖动平移波形（也可随时按住鼠标中键拖动）">平移</button>
+          </div>
+          <div class="tb-sep"></div>
+          <div class="tb-group">
+            <button class="tb-btn" id="zoom-in" title="横向放大 (+)：时间轴展开">＋ 时间</button>
+            <button class="tb-btn" id="zoom-out" title="横向缩小 (−)">－ 时间</button>
+          </div>
+          <div class="tb-sep"></div>
+          <div class="tb-group">
+            <button class="tb-btn" id="y-in" title="纵向放大波形幅值（收窄量程），也可 Ctrl+滚轮作用于鼠标所在通道">幅值＋</button>
+            <button class="tb-btn" id="y-out" title="纵向缩小波形幅值（展宽量程）">幅值－</button>
+            <button class="tb-btn" id="fit" title="恢复全时间范围与默认幅值 (F)">复位</button>
+          </div>
+          <div class="tb-sep"></div>
+          <div class="tb-group">
+            <button class="tb-btn" id="toggle-digital" title="开关量区显示：仅变位通道 / 全部通道">开关量：变位</button>
+            <button class="tb-btn" id="ch-filter-all" title="显示全部模拟量通道">全部通道</button>
+          </div>
+          <div class="tb-spacer"></div>
+          <div class="tb-readout" id="tb-readout"></div>
+        </div>
+
+        <div class="wave-wrap" id="wave-wrap">
+          <canvas id="wave"></canvas>
+          <div class="tooltip" id="tooltip" hidden></div>
+          <div class="wave-empty" id="wave-empty">
+            <div class="we-icon">
+              <svg viewBox="0 0 64 64" width="56" height="56"><path d="M6 34 C14 12 20 12 26 34 S36 56 42 34 S52 12 58 34" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+            </div>
+            <div class="we-title">选择左侧任意录波文件查看波形</div>
+            <div class="we-sub">鼠标悬停读数 · 滚轮缩放时间 · Ctrl+滚轮缩放幅值 · 拖动框选测量 · 双击复位</div>
+          </div>
+          <div class="wave-loading" id="wave-loading" hidden><div class="spinner"></div><span>正在读取录波…</span></div>
+        </div>
+
+        <div class="overview-wrap">
+          <div class="ov-label">总览</div>
+          <canvas id="overview"></canvas>
+        </div>
+        <div class="wave-foot">
+          <span><b>滚轮</b> 时间缩放</span>
+          <span><b>Ctrl+滚轮</b> 鼠标所在通道幅值缩放</span>
+          <span><b>拖动</b> 框选测量</span>
+          <span><b>中键拖动</b> / 平移模式 移动</span>
+          <span><b>单击</b> 固定游标 A（右侧显示读数）</span>
+          <span><b>双击</b> 复位</span>
+        </div>
+      </section>
+
+      <!-- 右侧：分析面板 -->
+      <aside class="inspector" id="inspector">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="diag">智能诊断</button>
+          <button class="tab" data-tab="measure">选区测量</button>
+          <button class="tab" data-tab="phase">相位差</button>
+          <button class="tab" data-tab="cursor">游标读数</button>
+        </div>
+        <div class="tab-body" id="tab-diag"><div class="empty-hint">打开录波后自动显示故障类型、区内/区外方向与判据。</div></div>
+        <div class="tab-body" id="tab-measure" hidden><div class="empty-hint">在波形区按住左键拖动选择区间，或点击下方按钮选取事件区间。</div></div>
+        <div class="tab-body" id="tab-phase" hidden><div class="empty-hint">打开录波后可比较任意两个通道的基波相位差。</div></div>
+        <div class="tab-body" id="tab-cursor" hidden><div class="empty-hint">在波形区单击即可固定黄色游标 A，这里显示该时刻全部通道的瞬时读数与开关量状态。</div></div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- 通道映射弹窗 -->
+  <div class="modal" id="modal-mapping" hidden>
+    <div class="modal-card">
+      <div class="modal-head"><h3>通道映射</h3><button class="modal-x" data-close="modal-mapping">✕</button></div>
+      <div class="modal-body">
+        <p class="muted">软件会按通道名称/单位自动识别三相电压、三相电流与零序通道。若识别有误（如现场通道命名不规范），可在此手动指定；零序通道可留空（将由三相量派生）。</p>
+        <div class="map-grid" id="map-grid"></div>
+        <div class="map-note" id="map-note"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" id="map-auto">恢复自动识别</button>
+        <div style="flex:1"></div>
+        <button class="btn ghost" data-close="modal-mapping">取消</button>
+        <button class="btn primary" id="map-apply">应用并重新分析</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 算法说明弹窗 -->
+  <div class="modal" id="modal-help" hidden>
+    <div class="modal-card wide">
+      <div class="modal-head"><h3>算法说明与判据依据</h3><button class="modal-x" data-close="modal-help">✕</button></div>
+      <div class="modal-body help-body">
+        <h4>一、总体流程</h4>
+        <ol>
+          <li><b>事件检测：</b>对每个模拟量通道，以周波有效值相对其静默基线（10 分位）的偏离构造能量曲线（幅值升高与降低都计为正偏离；空载/开断型通道按相对幅值计；幅度不足同类型最强通道 5% 的通道视为噪声不参与），把记录划分为高/低两种状态，再依据“电流是否明显增大、电压是否出现零压/不平衡/暂降”判定哪一侧为扰动事件，最后以整周波窗跳变最大准则精化起止时刻，窄脉冲事件用短窗峰值定位。可识别“脉冲型”（故障发生—切除）与“阶跃型”（故障持续至录波结束）。</li>
+          <li><b>分析窗：</b>跳过事件起始约 1 个周波的暂态，取后续 2 个周波作为稳态测量窗，计算各通道真有效值、基波相量（全周波 DFT）、峰值、谐波（2~9 次）、THD、序分量与零序功率方向。</li>
+          <li><b>分类判据树：</b>弱信号 → 瞬时脉冲 → 失压/信号消失 → 小电流接地（弧光 / 金属性 / 过渡电阻大）→ 短路（两相 / 两相接地 / 三相 / 单相）→ 单相断线 → 电压类扰动。</li>
+        </ol>
+
+        <h4>二、测量定义（选区测量）</h4>
+        <ul>
+          <li><b>真有效值：</b>√( Σx²/N )，含全部谐波与直流，适合任意长度选区。</li>
+          <li><b>基波有效值 / 相位：</b>全周波 DFT 提取 50 Hz 分量；相位为窗口起点的基波初相角，两通道相位差与窗口起点无关。</li>
+          <li><b>最大幅值（峰值）：</b>max|x|；<b>峰峰值：</b>max−min；<b>直流分量：</b>窗口均值。</li>
+          <li><b>THD：</b>√(Σₕ₌₂..₉ Xₕ²) / X₁。</li>
+          <li>建议选区不少于 1 个完整周波（50 Hz 时 20 ms），否则界面提示基波/相位/谐波仅供参考。</li>
+        </ul>
+
+        <h4>三、区内 / 区外方向判别</h4>
+        <ul>
+          <li><b>接地故障——零序功率方向法：</b>以实测零序电压/电流通道（无实测时由三相量派生）计算 φ₀ = ∠U₀ − ∠I₀、P₀ = U₀I₀cosφ₀、Q₀ = U₀I₀sinφ₀。
+            <br/>· cosφ₀ ≥ 0.15（P₀ &gt; 0）：零序有功由母线流向线路 → <b>区内</b>（消弧线圈接地/小电阻接地系统故障线路典型特征）；
+            <br/>· cosφ₀ ≤ −0.15：零序有功由线路流向母线 → <b>区外</b>；
+            <br/>· |cosφ₀| &lt; 0.15 时由无功符号判定：Q₀ &gt; 0（I₀ 滞后 U₀ 约 90°）→ <b>区内</b>；Q₀ &lt; 0（I₀ 超前 U₀ 约 90°，健全线路自身对地电容电流）→ <b>区外</b>。</li>
+          <li><b>相间短路——正序功率方向法：</b>φ = ∠U₁ − ∠I₁。cosφ ≥ 0.17（电流滞后电压 0°~80°）→ 区内；cosφ ≤ −0.17 → 区外；其余为边界“不确定”。同时给出正序阻抗角参考。</li>
+        </ul>
+
+        <h4>四、小电流接地与弧光接地识别</h4>
+        <ul>
+          <li><b>接地判据：</b>零序电压 U₀/Un ≥ 0.15（Un 取三相电压周波有效值 95 分位的中间值），或相电压通道无效时零序电压较事件前突增 ≥ 3 倍；且无两相及以上故障电流。</li>
+          <li><b>弧光综合评分（≥ 0.50 判弧光）：</b>0.40×零序电压畸变 + 0.40×零序电流畸变 + 0.10×零序电流“零休” + 0.10×燃弧间歇性。
+            <br/>· 畸变按分析窗 THD 与事件中最大周波 THD 折算（U₀ THD 12% 满分、I₀ THD 25% 满分），对应电弧非线性引起的 3、5、7 次谐波显著；
+            <br/>· “零休”：基波过零附近电流停留在 ±8% 峰值以内的时间 ≥ 0.80 ms（纯正弦约 0.41 ms）；
+            <br/>· 间歇性：零序电压周波幅值波动系数 ≥ 55% 或突发燃弧区段 ≥ 2 次。</li>
+          <li><b>金属性接地：</b>U₀/Un ≥ 0.55 且畸变低；否则为过渡电阻较大的接地。</li>
+          <li><b>短路分类：</b>以故障相电流（基波有效值 ≥ 最大相的 45% 且 ≥ 0.6）确定故障相数；“是否接地”须同时具备零序电压（U₀/Un ≥ 0.12 或满足接地电压判据）与零序电流（I₀ ≥ 0.08×最大相电流），因此不接地系统的两相短路即使出现零序电压也不会误判为两相接地。若三相电压几乎无跌落则提示可能为二次加量/保护传动试验。</li>
+          <li><b>弧光畸变统计：</b>事件起始的第一个周波属于故障投入暂态，不计入弧光 THD 统计，仅取之后至事件结束前的周波。</li>
+        </ul>
+
+        <h4>五、电流接线校正（现场痛点）</h4>
+        <p>开关进线侧、出线侧安装与实际方向相反时，电流相位反 180° 且 A、C 相电流互换。启用「进出线接反」后，分析前先执行 IA↔IC 通道互换并对三相及零序电流取反，再进行序分量、方向与故障相别计算。<b>波形显示仍为原始采样</b>，便于核对原始录波。校正可使方向由区外纠正为区内、故障相别由 BC 纠正为 AB 等。</p>
+
+        <h4>六、置信度与提示</h4>
+        <p>置信度由判据清晰度与数据质量共同决定：出现“相电压通道接近零而零序电压很大”“零序电压大于 1.5 倍额定相电压”“零序实测与派生不一致”“故障时电压无跌落”等情况会降低置信度并在“数据质量提示”中列明。现场数据可能存在二次加量试验、通道变比不一致、CT/PT 回路异常等，请结合提示与原始波形复核。</p>
+
+        <h4>七、参考依据</h4>
+        <ul class="refs">
+          <li>IEEE Std C37.111-1999, <i>IEEE Standard Common Format for Transient Data Exchange (COMTRADE) for Power Systems</i>.</li>
+          <li>DL/T 634.5101 / DL/T 634.5104（IEC 60870-5-101/104）配电自动化终端通信与信息体定义。</li>
+          <li>小电流接地系统单相接地选线/定位常用原理：零序功率方向法（基波、五次谐波）、零序有功分量法、首半波法——见《电力系统自动化》《电网技术》《电力系统保护与控制》相关综述。</li>
+          <li>弧光高阻接地识别特征：零序电流/电压谐波畸变、过零“零休”、燃弧间歇性——见《中国电机工程学报》弧光高阻接地故障检测相关论文及《电力系统保护与控制》配电网高阻接地故障综述。</li>
+        </ul>
+        <p class="muted small">注：软件中的阈值（如 U₀/Un ≥ 0.15、THD 满分 12%/25%、零休 0.80 ms 等）为通用工程经验值，可按当地电网接地方式与装置定值在源码 <code>analyze.go</code> 中调整。</p>
+      </div>
+      <div class="modal-foot"><div style="flex:1"></div><button class="btn primary" data-close="modal-help">我知道了</button></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+  <div class="busy-overlay" id="busy" hidden><div class="busy-card"><div class="spinner dark"></div><span id="busy-text">正在加载…</span></div></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
