@@ -349,3 +349,45 @@ func TestCurrentJumpWithNormalVoltage(t *testing.T) {
 		t.Errorf("电压无跌落时置信度应略低于电压一致情形，得到 %.2f", a.Diagnosis.Confidence)
 	}
 }
+
+// TestLineVoltageOnlyTwoChannels 录波只配置两路线电压通道（如 UAB、UBC，无 UCA 通道）时，
+// 由 UAB+UBC+UCA=0 补齐第三路并派生三相相电压，诊断仍可正常给出故障相别。
+func TestLineVoltageOnlyTwoChannels(t *testing.T) {
+	gen := func(k int, th float64) []float64 {
+		ea, eb, ec := ftPhases(th)
+		ua, ub, uc := ea, eb, ec
+		if inFault(k) {
+			ua, ub, uc = ftFaultBCVolt(ea)
+		}
+		ia := 0.02 * math.Sqrt2 * math.Cos(th - 20*math.Pi/180)
+		ib := 0.02 * math.Sqrt2 * math.Cos(th - 20*math.Pi/180 - 2*math.Pi/3)
+		ic := 0.02 * math.Sqrt2 * math.Cos(th - 20*math.Pi/180 + 2*math.Pi/3)
+		if inFault(k) {
+			d := 0.9 * math.Sqrt2 * math.Cos(th - 155*math.Pi/180)
+			ib, ic = d, -d
+		}
+		return []float64{ua - ub, ub - uc, ia, ib, ic}
+	}
+	rec := ftMakeRec("line_voltage_only_two", []string{"UAB1", "UBC1", "Ia1", "Ib1", "Ic1"},
+		[]string{"V", "V", "V", "V", "V"}, gen)
+	deriveLineVoltages(rec)
+	if len(rec.Analog) != 8 {
+		t.Fatalf("两路线电压应派生三相相电压（5+3=8 通道），得到 %d", len(rec.Analog))
+	}
+	// 故障前 k=100 时派生 Ua 应等于原始相电压 ea
+	k := 100
+	th := 2 * math.Pi * ftF0 * float64(k) / ftFS
+	ea, _, _ := ftPhases(th)
+	if got := rec.AnalogData[5][k]; math.Abs(got-ea) > 0.25 {
+		t.Errorf("由 UAB/UBC 派生的 Ua 不正确: %.3f（期望 %.3f）", got, ea)
+	}
+	a := AnalyzeRecord(rec, nil, Correction{})
+	t.Logf("two-line-voltage: %s | %s | phases=%s dir=%s conf=%.2f notes=%v", a.Diagnosis.Short, a.Diagnosis.Type, a.Diagnosis.FaultPhases, a.Diagnosis.Direction.Result, a.Diagnosis.Confidence, a.Diagnosis.Notes)
+	if a.Diagnosis.Category != "short_2ph" || a.Diagnosis.FaultPhases != "B、C相" {
+		t.Errorf("期望 两相相间短路 B、C相，得到 %s / %s", a.Diagnosis.Category, a.Diagnosis.FaultPhases)
+	}
+	joined := strings.Join(a.Diagnosis.Notes, "\n")
+	if !strings.Contains(joined, "线电压") || !strings.Contains(joined, "派生") {
+		t.Errorf("应注明线电压派生说明，notes=%v", a.Diagnosis.Notes)
+	}
+}
