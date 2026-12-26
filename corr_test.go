@@ -1,11 +1,12 @@
 package main
 
 import (
+	"math"
 	"path/filepath"
 	"testing"
 )
 
-func TestCorrectionFlipsDirection(t *testing.T) {
+func TestCorrectionFlipsPhasesAndAngle(t *testing.T) {
 	f := filepath.Join(sampleDir(t), "BAY01_0347_20230707_104123_164.cfg")
 	rec, err := LoadRecord(f)
 	if err != nil {
@@ -13,10 +14,17 @@ func TestCorrectionFlipsDirection(t *testing.T) {
 	}
 	a := AnalyzeRecord(rec, nil, Correction{})
 	b := AnalyzeRecord(rec, nil, Correction{SwapAC: true, InvertI: true})
-	t.Logf("raw : %s %s phases=%s dir=%s phi=%.1f", a.Diagnosis.Short, a.Diagnosis.FaultPhases, a.Diagnosis.FaultPhases, a.Diagnosis.Direction.Result, a.Seq.PhiUI)
-	t.Logf("corr: %s phases=%s dir=%s phi=%.1f map=%v", b.Diagnosis.Short, b.Diagnosis.FaultPhases, b.Diagnosis.Direction.Result, b.Seq.PhiUI, b.Mapping)
-	if a.Diagnosis.Direction.Result == b.Diagnosis.Direction.Result {
-		t.Errorf("expected direction to change after correction")
+	t.Logf("raw : %s phases=%s dir=%s method=%s phi=%.1f", a.Diagnosis.Short, a.Diagnosis.FaultPhases, a.Diagnosis.Direction.Result, a.Diagnosis.Direction.Method, a.Seq.PhiUI)
+	t.Logf("corr: %s phases=%s dir=%s method=%s phi=%.1f map=%v", b.Diagnosis.Short, b.Diagnosis.FaultPhases, b.Diagnosis.Direction.Result, b.Diagnosis.Direction.Method, b.Seq.PhiUI, b.Mapping)
+	// 短路故障一律按区内认定；校正只翻转相别与方向角，不改变区内结论
+	if a.Diagnosis.Direction.Result != "区内" || b.Diagnosis.Direction.Result != "区内" {
+		t.Errorf("short circuit should always be in-zone, got %s / %s", a.Diagnosis.Direction.Result, b.Diagnosis.Direction.Result)
+	}
+	if math.Abs(a.Seq.PhiUI-b.Seq.PhiUI) < 90 {
+		t.Errorf("expected positive-sequence angle to flip ~180° after correction")
+	}
+	if a.Diagnosis.FaultPhases != "B、C相" {
+		t.Errorf("expected phases B、C before swap, got %s", a.Diagnosis.FaultPhases)
 	}
 	if b.Diagnosis.FaultPhases != "A、B相" {
 		t.Errorf("expected phases A、B after swap, got %s", b.Diagnosis.FaultPhases)

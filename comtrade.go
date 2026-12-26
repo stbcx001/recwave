@@ -29,6 +29,8 @@ type AnalogChannel struct {
 	Primary   float64 `json:"primary"`
 	Secondary float64 `json:"secondary"`
 	PS        string  `json:"ps"` // P/p=一次值, S/s=二次值
+	// Derived 为 true 表示该通道并非录波原始通道，而是由其它通道换算派生（如由线电压派生的相电压）。
+	Derived bool `json:"derived,omitempty"`
 }
 
 // DigitalChannel 开关量通道定义。
@@ -73,6 +75,8 @@ type Record struct {
 	// DigitalEvents 记录开关量变位事件。
 	DigitalEvents []DigitalEvent `json:"digitalEvents"`
 	Warnings      []string       `json:"warnings"`
+	// DerivedNote 记录派生通道说明（例如仅采集线电压时由 UAB/UBC 派生三相相电压）。
+	DerivedNote string `json:"derivedNote,omitempty"`
 }
 
 // DigitalEvent 开关量变位。
@@ -377,6 +381,8 @@ func LoadRecord(cfgPath string) (*Record, error) {
 		rec.TriggerOfsMs = 0
 	}
 	buildDigitalEvents(rec)
+	// 若终端仅提供线电压（UAB、UBC…），派生三相相电压通道，使后续分析与界面无需专门区分
+	deriveLineVoltages(rec)
 	return rec, nil
 }
 
@@ -585,45 +591,42 @@ func isCurrentUnit(u string) bool {
 	return u == "A" || u == "KA" || strings.HasPrefix(u, "AMP") || u == "安"
 }
 
-// DetectMapping 依据通道名与单位自动识别三相电压/电流及零序通道。
+// DetectMapping 依据通道名（优先）与单位自动识别三相电压 / 电流及零序通道。
+// 兼容电子式互感器以电压信号(V)输出电流的情况：通道名以 I / 含“电流”时按电流处理。
 func DetectMapping(rec *Record) Mapping {
 	m := DefaultMapping()
-	// 先按名称精确识别
+	if rec == nil {
+		return m
+	}
 	for j, ch := range rec.Analog {
-		name := strings.ToUpper(strings.TrimSpace(ch.Name))
-		unitV := isVoltageUnit(ch.Unit)
-		unitI := isCurrentUnit(ch.Unit)
-		if !unitV && !unitI {
-			// 根据名称首字母推断
-			if strings.HasPrefix(name, "U") || strings.HasPrefix(name, "V") {
-				unitV = true
-			} else if strings.HasPrefix(name, "I") {
-				unitI = true
-			}
-		}
-		if !unitV && !unitI {
+		volt, curr := channelKind(ch)
+		if !volt && !curr {
 			continue
 		}
-		// 去掉空格、下划线、数字
+		if volt {
+			// 线电压通道（UAB/UBC/UCA 等）不能当作相电压；仅采集线电压时由 deriveLineVoltages 派生相电压通道
+			if _, _, ok := lineVoltagePair(ch.Name); ok {
+				continue
+			}
+		}
+		name := strings.ToUpper(strings.TrimSpace(ch.Name))
 		core := strings.NewReplacer(" ", "", "_", "", "-", "", "1", "", "2", "", "3", "", "4", "").Replace(name)
 		isZero := strings.ContainsAny(core, "Z0") || strings.Contains(ch.Name, "零") ||
 			strings.HasPrefix(core, "3U") || strings.HasPrefix(core, "3I") || core == "UN" || core == "IN"
-		if isZero && !strings.Contains(core, "A") && !strings.Contains(core, "B") && !strings.Contains(core, "C") {
-			if unitV {
+		if isZero && !strings.ContainsAny(core, "ABC") {
+			if volt {
 				setRoleIfFree(m, RoleU0, j)
-			} else if unitI {
+			} else if curr {
 				setRoleIfFree(m, RoleI0, j)
 			}
 			continue
 		}
-		// 相别：取核心字符串中出现的相字母；若同时出现两个不同相字母（如 UAB）则跳过
 		phases := map[rune]bool{}
 		for _, r := range core {
 			if r == 'A' || r == 'B' || r == 'C' {
 				phases[r] = true
 			}
 		}
-		// 名称就是单字母 A/B/C 的情况（少见）
 		if len(phases) != 1 {
 			if len(core) == 1 && (core == "A" || core == "B" || core == "C") {
 				phases[rune(core[0])] = true
@@ -635,19 +638,19 @@ func DetectMapping(rec *Record) Mapping {
 		for r := range phases {
 			switch r {
 			case 'A':
-				if unitV {
+				if volt {
 					role = RoleUA
 				} else {
 					role = RoleIA
 				}
 			case 'B':
-				if unitV {
+				if volt {
 					role = RoleUB
 				} else {
 					role = RoleIB
 				}
 			case 'C':
-				if unitV {
+				if volt {
 					role = RoleUC
 				} else {
 					role = RoleIC
@@ -658,19 +661,15 @@ func DetectMapping(rec *Record) Mapping {
 			setRoleIfFree(m, role, j)
 		}
 	}
-
-	// 没有识别到三相电压组时，按单位/顺序回退推断（仅当恰好存在相关通道）
-	countRole := func(roles ...ChannelRole) int {
-		c := 0
-		for _, r := range roles {
-			if m[r] >= 0 {
-				c++
+	// 识别“某相电压通道整份录波几乎无电压”的情况（PT 损坏 / 未接入 / 接触不良），从映射中剔除该相，
+	// 避免把 PT 故障当作接地或电压扰动，也避免污染派生零序与额定电压估计。
+	if len(rec.AnalogData) == len(rec.Analog) && len(rec.Analog) > 0 {
+		if dead := deadPhaseVoltages(rec, m); len(dead) > 0 {
+			roles := []ChannelRole{RoleUA, RoleUB, RoleUC}
+			for _, i := range dead {
+				m[roles[i]] = -1
 			}
 		}
-		return c
-	}
-	if countRole(RoleUA, RoleUB, RoleUC) == 0 && countRole(RoleU0) == 0 {
-		// 回退：没有任何电压通道被识别，暂不猜测
 	}
 	return m
 }

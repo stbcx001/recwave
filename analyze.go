@@ -209,6 +209,10 @@ type FullAnalysis struct {
 	Arc         ArcMetrics    `json:"arc"`
 	Channels    []ChanMetrics `json:"channels"`
 	Warnings    []string      `json:"warnings"`
+	// VoltBroken 记录整份录波几乎无电压的相电压通道（如 "B"），通常为 PT 损坏/保险熔断/未接入。
+	VoltBroken []string `json:"voltBroken,omitempty"`
+	// DerivedNote 相电压由线电压派生的说明（非空表示相电压通道为派生得到）。
+	DerivedNote string `json:"derivedNote,omitempty"`
 }
 
 // RegionResult 鼠标选区测量结果。
@@ -463,11 +467,9 @@ func computeSeqAndZero(rec *Record, m Mapping, i1, i2 int) (*SeqMetrics, *ZeroPa
 // 扰动事件检测
 // ---------------------------------------------------------------------------
 
-// estimateUNom 用三相电压周波有效值的 95 分位估计额定相电压。
+// estimateUNom 用可用相电压通道周波有效值的 95 分位估计额定相电压。
+// 允许只存在 2 路健康相电压通道（某相 PT 损坏被剔除时仍能给出额定值）。
 func estimateUNom(rec *Record, m Mapping) (float64, bool) {
-	if m[RoleUA] < 0 || m[RoleUB] < 0 || m[RoleUC] < 0 {
-		return 0, false
-	}
 	W := int(math.Round(rec.SampleRate / rec.LineFreq))
 	if W < 8 {
 		W = 8
@@ -475,14 +477,29 @@ func estimateUNom(rec *Record, m Mapping) (float64, bool) {
 	hop := maxInt(1, W/4)
 	p95s := make([]float64, 0, 3)
 	for _, r := range []ChannelRole{RoleUA, RoleUB, RoleUC} {
-		cr := cycleRMS(rec.AnalogData[m[r]], W, hop)
+		ch := m[r]
+		if ch < 0 || ch >= len(rec.AnalogData) {
+			continue
+		}
+		cr := cycleRMS(rec.AnalogData[ch], W, hop)
 		if len(cr) == 0 {
-			return 0, false
+			continue
 		}
 		p95s = append(p95s, percentile(sortedCopy(cr), 0.95))
 	}
+	if len(p95s) == 0 {
+		return 0, false
+	}
 	sort.Float64s(p95s)
-	u := p95s[1]
+	var u float64
+	switch len(p95s) {
+	case 1:
+		u = p95s[0]
+	case 2:
+		u = (p95s[0] + p95s[1]) / 2
+	default:
+		u = p95s[len(p95s)/2]
+	}
 	if u <= 1e-9 {
 		return 0, false
 	}
@@ -490,9 +507,15 @@ func estimateUNom(rec *Record, m Mapping) (float64, bool) {
 }
 
 // detectEvent 检测录波中的扰动事件并定位起止采样点。
-// 思路：逐通道构造相对“静默基线”的偏离能量 P(k)，按中位阈值把时间轴分成高/低两种状态；
-// 再依据“状态严重度”（电流更大者、其次电压明显偏离者优先）判定哪一侧是扰动事件，
-// 最后在样本级偏离曲线上用跳变最大准则精化起止点。
+//
+// 录波多数是“故障前约 4 周波 + 故障后约 8 周波”，即扰动段占整个记录的大多数，
+// 因此不能假设“静默基线占多数”。这里按通道物理角色分别定义基线：
+//   - 相电流 / 零序电流：基线取低位（10 分位，近似故障前负荷/噪底），只对“抬升”计偏离；
+//   - 相电压：基线取高位（90 分位，近似正常电压），对跌落计偏离（对升高按 0.35 权重计）；
+//   - 零序电压：基线取低位，对抬升计偏离。
+//
+// 加权合成扰动能量 P(k) 后，把记录分为高/低两种状态；用电流/电压特征判定哪一侧是扰动事件
+// （兼容“电压突升恢复”等反向情形），最后在样本级偏离曲线上以整周波窗跳变最大准则精化起止点。
 func detectEvent(rec *Record, m Mapping) EventInfo {
 	ev := EventInfo{}
 	n := rec.SampleCount
@@ -507,60 +530,113 @@ func detectEvent(rec *Record, m Mapping) EventInfo {
 	}
 	hop := maxInt(1, W/8)
 
+	const (
+		kindSkip = iota
+		kindVoltPhase
+		kindCurrPhase
+		kindVoltZero
+		kindCurrZero
+	)
+	kind := make([]int, na)
+	assign := func(role ChannelRole, k int) {
+		if ch := m[role]; ch >= 0 && ch < na && kind[ch] == kindSkip {
+			kind[ch] = k
+		}
+	}
+	for _, r := range []ChannelRole{RoleUA, RoleUB, RoleUC} {
+		assign(r, kindVoltPhase)
+	}
+	for _, r := range []ChannelRole{RoleIA, RoleIB, RoleIC} {
+		assign(r, kindCurrPhase)
+	}
+	assign(RoleU0, kindVoltZero)
+	assign(RoleI0, kindCurrZero)
+	// 角色缺失时按通道类型兜底（例如无映射的手动调用场景）
+	for j := 0; j < na; j++ {
+		if kind[j] != kindSkip {
+			continue
+		}
+	}
+
 	preSq := make([][]float64, na)
 	crAll := make([][]float64, na)
 	base := make([]float64, na)
 	weight := make([]float64, na)
-	mode := make([]uint8, na) // 0=周期型 ln 偏离, 1=空载型 相对幅值
 	p95Arr := make([]float64, na)
-	curType := make([]bool, na)
-	maxP95, maxP95V, maxP95I := 0.0, 0.0, 0.0
 	for j := 0; j < na; j++ {
+		base[j] = 1
+		if kind[j] == kindSkip {
+			continue
+		}
 		preSq[j] = prefixSq(rec.AnalogData[j])
 		cr := cycleRMS(rec.AnalogData[j], W, hop)
 		crAll[j] = cr
 		if len(cr) == 0 {
-			base[j], weight[j] = 1, 0
 			continue
 		}
 		sc := sortedCopy(cr)
-		p10 := percentile(sc, 0.10)
-		p95 := percentile(sc, 0.95)
+		p10 := math.Max(percentile(sc, 0.10), 1e-12)
+		p95 := math.Max(percentile(sc, 0.95), 1e-12)
+		p90 := math.Max(percentile(sc, 0.90), 1e-12)
 		p95Arr[j] = p95
-		curType[j] = isCurrentUnit(rec.Analog[j].Unit)
-		if p95 > maxP95 {
-			maxP95 = p95
-		}
-		if curType[j] {
-			if p95 > maxP95I {
-				maxP95I = p95
+		// 权重在“低/高差 4 倍”时达到满权重 1（相比 log10 原值对小幅变化更敏感）
+		rng := clamp(math.Log10(math.Max(p95/p10, 1))/math.Log10(4), 0, 1)
+		_ = p90
+		switch kind[j] {
+		case kindVoltPhase:
+			// 相电压取低位（10 分位）作基线：只对“偏离低位基线”的电压（如正常电压/电压升高）敏感，
+			// 故障后的低电压/零压状态被视为低位常态。这样“故障后跳闸失压”（先有电流/电压、后全零）
+			// 这类记录也能被正确切分为两段，而不会前后两段都判为“异常”。
+			base[j] = math.Max(p10, 1e-12)
+			weight[j] = rng
+			if weight[j] < 0.08 {
+				weight[j] = 0
 			}
-		} else if p95 > maxP95V {
-			maxP95V = p95
+		case kindCurrPhase:
+			base[j] = math.Max(p10, 0.03*p95)
+			weight[j] = rng
+			if weight[j] < 0.08 {
+				weight[j] = 0
+			}
+		default: // 零序电压 / 零序电流：抬升型
+			base[j] = math.Max(p10, 0.05*p95)
+			weight[j] = rng
+			if weight[j] < 0.10 {
+				weight[j] = 0
+			}
 		}
-		if p95 < 1e-12 {
-			base[j], weight[j] = 1, 0
-			continue
-		}
-		if p10 <= 0.02*p95 {
-			mode[j] = 1
-			base[j] = p95
-			weight[j] = 1
-			continue
-		}
-		base[j] = p10
-		weight[j] = clamp(math.Log10(p95/p10), 0, 1)
 	}
-	// 幅度过小的通道视为噪声/未接入：以同类型（电压/电流）最强通道的 5% 为门限；
-	// 同时若某类型整体远小于另一类型（<10%），则该类型按全记录最强通道折算门限。
-	if maxP95 > 0 {
-		for j := 0; j < na; j++ {
-			ref := maxP95V
-			if curType[j] {
-				ref = maxP95I
+	// 幅度过小的通道视为噪声/未接入：相通道按同类型最强通道的 5% 设门限；
+	// 零序通道按同类型最强通道的 1% 设门限（零序量正常时远小于相量）。
+	maxV, maxI := 0.0, 0.0
+	for j := 0; j < na; j++ {
+		switch kind[j] {
+		case kindVoltPhase, kindVoltZero:
+			if p95Arr[j] > maxV {
+				maxV = p95Arr[j]
 			}
-			ref = math.Max(ref, 0.10*maxP95)
-			if p95Arr[j] < 0.05*ref {
+		case kindCurrPhase, kindCurrZero:
+			if p95Arr[j] > maxI {
+				maxI = p95Arr[j]
+			}
+		}
+	}
+	for j := 0; j < na; j++ {
+		switch kind[j] {
+		case kindVoltPhase:
+			if maxV <= 0 || p95Arr[j] < 0.05*maxV {
+				weight[j] = 0
+			}
+		case kindCurrPhase:
+			if maxI <= 0 || p95Arr[j] < 0.05*maxI {
+				weight[j] = 0
+			}
+		case kindVoltZero:
+			if maxV <= 0 || p95Arr[j] < 0.01*maxV {
+				weight[j] = 0
+			}
+		case kindCurrZero:
+			if maxI <= 0 || p95Arr[j] < 0.01*maxI {
 				weight[j] = 0
 			}
 		}
@@ -568,9 +644,10 @@ func detectEvent(rec *Record, m Mapping) EventInfo {
 
 	if debugDetect {
 		for j := 0; j < na; j++ {
-			fmt.Printf("  [ch] %-4s mode=%d base=%.5g w=%.3f\n", rec.Analog[j].Name, mode[j], base[j], weight[j])
+			fmt.Printf("  [ch] %-8s kind=%d base=%.5g w=%.3f\n", rec.Analog[j].Name, kind[j], base[j], weight[j])
 		}
 	}
+
 	K := (n-W)/hop + 1
 	P := make([]float64, K)
 	chPeak := make([]float64, na)
@@ -579,19 +656,21 @@ func detectEvent(rec *Record, m Mapping) EventInfo {
 		b := a + W
 		var s float64
 		for j := 0; j < na; j++ {
-			if weight[j] <= 0.02 {
+			if weight[j] <= 0 {
 				continue
 			}
-			r := rangeRMS(preSq[j], a, b)
-			var q float64
-			if mode[j] == 1 {
-				v := clamp(r/base[j], 0, 3)
-				q = v * v
+			r := math.Max(rangeRMS(preSq[j], a, b), 1e-12)
+			var d float64
+			if kind[j] == kindVoltPhase {
+				if r >= base[j] {
+					d = clamp(0.35*math.Log(r/base[j]), 0, 2)
+				} else {
+					d = clamp(math.Log(base[j]/r), 0, 3)
+				}
 			} else {
-				v := math.Log(clamp(r/base[j], 0.02, 50))
-				q = v * v
+				d = clamp(math.Log(r/base[j]), 0, 3)
 			}
-			c := weight[j] * q
+			c := weight[j] * d * d
 			s += c
 			if c > chPeak[j] {
 				chPeak[j] = c
@@ -609,29 +688,30 @@ func detectEvent(rec *Record, m Mapping) EventInfo {
 		}
 	}
 	if debugDetect {
-		fmt.Printf("  [detect] K=%d W=%d hop=%d quiet=%.2f p90=%.2f max=%.2f\n  [P] ", K, W, hop, quiet, p90, maxP)
-		for k := 0; k < K; k += 2 {
+		fmt.Printf("  [detect] K=%d W=%d hop=%d quiet=%.3f p90=%.3f maxP=%.3f\n  [P] ", K, W, hop, quiet, p90, maxP)
+		for k := 0; k < K; k += maxInt(1, K/30) {
 			fmt.Printf("%.1f ", P[k])
 		}
 		fmt.Println()
 	}
-	// 显著事件须满足：总体状态分离度足够，且至少有一个“高可信通道”(权重≥0.5) 出现明显偏离
+	// 显著事件需满足：至少有一个权重足够的通道出现明显偏离，且整体状态分离度足够
 	strong := false
 	for j := 0; j < na; j++ {
-		if weight[j] >= 0.5 && chPeak[j] >= 0.5 {
+		if weight[j] >= 0.35 && chPeak[j] >= 0.25 {
 			strong = true
 			break
 		}
 	}
-	if maxP-quiet < 0.12 || !strong {
+	if maxP-quiet < 0.30 || !strong {
 		return ev
 	}
-	// 高状态阈值：取静默基线与峰值之间的一半，并限制在 [0.10, 0.35] 的绝对余量内
-	delta := 0.5 * (maxP - quiet)
-	delta = clamp(delta, 0.10, 0.35)
-	mid := quiet + delta
+	// 高状态阈值：静默基线之上的相对余量（适应 P 的量级差异）
+	mid := quiet + math.Max(0.25, 0.12*(maxP-quiet))
 
+	// 高 / 低 P 状态的物理严重度（电流更大、电压更低/更不平衡的一侧更有可能是扰动事件）
 	curHi, curLo, volHi, volLo := 0.0, 0.0, 0.0, 0.0
+	curPHi, curPLo, volPHi, volPLo := 0.0, 0.0, 0.0, 0.0
+	cntPHi, cntPLo := 0, 0
 	cntHi, cntLo := 0, 0
 	uHi, uLo := [3]float64{}, [3]float64{}
 	pv := [3]int{m[RoleUA], m[RoleUB], m[RoleUC]}
@@ -646,26 +726,42 @@ func detectEvent(rec *Record, m Mapping) EventInfo {
 			if len(crAll[j]) <= k {
 				continue
 			}
-			r := crAll[j][k]
-			if isCurrentUnit(rec.Analog[j].Unit) {
+			switch kind[j] {
+			case kindCurrPhase:
 				if hi {
-					curHi += r
+					curHi += crAll[j][k]
+					curPHi += crAll[j][k]
 				} else {
-					curLo += r
+					curLo += crAll[j][k]
+					curPLo += crAll[j][k]
 				}
-			} else {
+			case kindCurrZero:
 				if hi {
-					volHi += r
+					curHi += crAll[j][k]
 				} else {
-					volLo += r
+					curLo += crAll[j][k]
+				}
+			case kindVoltPhase:
+				if hi {
+					volHi += crAll[j][k]
+					volPHi += crAll[j][k]
+				} else {
+					volLo += crAll[j][k]
+					volPLo += crAll[j][k]
+				}
+			case kindVoltZero:
+				if hi {
+					volHi += crAll[j][k]
+				} else {
+					volLo += crAll[j][k]
 				}
 			}
 			for pi := 0; pi < 3; pi++ {
 				if pv[pi] == j {
 					if hi {
-						uHi[pi] += r
+						uHi[pi] += crAll[j][k]
 					} else {
-						uLo[pi] += r
+						uLo[pi] += crAll[j][k]
 					}
 				}
 			}
@@ -678,6 +774,23 @@ func detectEvent(rec *Record, m Mapping) EventInfo {
 	curLo /= float64(cntLo)
 	volHi /= float64(cntHi)
 	volLo /= float64(cntLo)
+	// 相电压/相电流单通道平均（不含零序，避免零序量主导方向判断）
+	nVP, nCP := 0, 0
+	for j := 0; j < na; j++ {
+		if kind[j] == kindVoltPhase {
+			nVP++
+		} else if kind[j] == kindCurrPhase {
+			nCP++
+		}
+	}
+	if nVP > 0 {
+		volPHi /= float64(cntHi * nVP)
+		volPLo /= float64(cntLo * nVP)
+	}
+	if nCP > 0 {
+		curPHi /= float64(cntHi * nCP)
+		curPLo /= float64(cntLo * nCP)
+	}
 	unbalance := func(u [3]float64, cnt int) float64 {
 		for i := range u {
 			u[i] /= float64(cnt)
@@ -689,38 +802,34 @@ func detectEvent(rec *Record, m Mapping) EventInfo {
 		return (mx - mn) / mx
 	}
 	unbHi, unbLo := unbalance(uHi, cntHi), unbalance(uLo, cntLo)
+	// 新能量曲线的“高 P 状态”默认就是偏离正常运行水平的状态（即扰动事件）。
+	// 两种需要翻转的情形：
+	//   1) 低 P 状态电流明显更大：基线取到了故障态而高 P 侧反而是正常态（如电压突升恢复类录波）；
+	//   2) 低 P 状态相电压明显更低（跌落）而相电流基本相当：电压暂降类扰动，事件在低 P 侧。
+	//      （若低 P 状态电流同时大幅减小，则是 0347 这类“先故障/加量、后又失压”的录波，仍取高 P 侧为事件）
 	eventHigh := true
 	switch {
-	case curLo > 1.25*curHi && curLo-curHi > 0.3:
+	case curLo > 1.3*curHi && curLo-curHi > 0.3:
 		eventHigh = false
-	case curHi > 1.25*curLo && curHi-curLo > 0.3:
-		eventHigh = true
-	case volHi < 0.15*volLo:
-		eventHigh = false // 高 P 状态几乎为零压/极低电压，事件应在有压状态
-	case volLo < 0.15*volHi:
-		eventHigh = true
-	default:
-		// 电流相近、电压均非零压：取持续时间较短的一侧为扰动事件（暂降/暂升/脉冲多为短时）
-		if cntHi != cntLo {
-			eventHigh = cntHi < cntLo
-		} else {
-			eventHigh = unbHi >= unbLo
-		}
+	case volPHi > 0 && volPLo > 0 && volPLo < 0.6*volPHi && curPHi > 0 && curPLo >= 0.8*curPHi:
+		eventHigh = false
 	}
+	_ = unbHi
+	_ = unbLo
+	_ = volHi
+	_ = volLo
+	_ = cntPHi
+	_ = cntPLo
 	if debugDetect {
-		fmt.Printf("  [state] curHi=%.3f curLo=%.3f volHi=%.2f volLo=%.2f eventHigh=%v mid=%.2f\n", curHi, curLo, volHi, volLo, eventHigh, mid)
+		fmt.Printf("  [state] curHi=%.4g curLo=%.4g volHi=%.3g volLo=%.3g unb=(%.2f,%.2f) cnt=(%d,%d) eventHigh=%v mid=%.2f\n", curHi, curLo, volHi, volLo, unbHi, unbLo, cntHi, cntLo, eventHigh, mid)
 	}
 
 	above := make([]bool, K)
-	aboveCnt := 0
 	for k := 0; k < K; k++ {
 		if eventHigh {
 			above[k] = P[k] >= mid
 		} else {
 			above[k] = P[k] < mid
-		}
-		if above[k] {
-			aboveCnt++
 		}
 	}
 	// 填补单窗口空洞
@@ -752,7 +861,7 @@ func detectEvent(rec *Record, m Mapping) EventInfo {
 	if len(runs) == 0 {
 		return ev
 	}
-	// 选 excess 最大的段；能量占比 ≥25% 且与当前区间相邻（间隔 ≤4 窗口）的段并入
+	// 选 excess 最大的段；能量占比 ≥25% 且与当前区间相邻（间隔 ≤4 窗口）的段并入（如间歇性燃弧）
 	best := 0
 	for i := range runs {
 		if runs[i].excess > runs[best].excess {
@@ -790,27 +899,39 @@ func detectEvent(rec *Record, m Mapping) EventInfo {
 		fmt.Printf("  [runs] best=%d..%d excess=%.1f nRuns=%d mergedTo=%d..%d\n", runs[best].s, runs[best].e, runs[best].excess, len(runs), evRun.s, evRun.e)
 	}
 	if evRun.e-evRun.s >= K {
-		return ev // 两种状态未形成有限事件
+		return ev
 	}
 
-	// 样本级偏离曲线（相对静默基线，幅值升高与降低均为正偏离）
+	// 样本级偏离曲线：电流按瞬时幅值超过故障前峰值的比例，电压按瞬时平方相对正常水平的下降/上升
 	ps := make([]float64, n)
 	for j := 0; j < na; j++ {
-		if weight[j] <= 0.02 {
+		if weight[j] <= 0 {
 			continue
 		}
 		w := weight[j]
 		ref := math.Sqrt2 * base[j]
+		if ref <= 1e-12 {
+			continue
+		}
 		v := rec.AnalogData[j]
-		if mode[j] == 1 {
+		if kind[j] == kindVoltPhase {
 			for i := 0; i < n; i++ {
-				q := v[i] / ref
-				ps[i] += w * q * q
+				r := math.Abs(v[i]) / ref
+				if r <= 1 {
+					continue // 不高于低位基线：视为低位常态（失压/故障态），不计偏离
+				}
+				d := clamp(0.35*math.Log(r), 0, 2)
+				ps[i] += w * d * d
 			}
 		} else {
 			for i := 0; i < n; i++ {
-				e := math.Abs(v[i])/ref - 1
-				ps[i] += w * e * e
+				d := math.Abs(v[i])/ref - 1
+				if d > 0 {
+					if d > 4 {
+						d = 4
+					}
+					ps[i] += w * d * d
+				}
 			}
 		}
 	}
@@ -862,30 +983,112 @@ func detectEvent(rec *Record, m Mapping) EventInfo {
 			end = a0 + r + wsm/2 + 1
 		}
 	} else {
-		// 常规事件：整周波窗跳变最大准则精化起止点（整周波窗可滤除 2 倍频纹波）
-		// 起点：粗估 kFirst*hop + W/2，±W 内找 |M(c,c+W) − M(c-W,c)| 最大点
-		if evRun.s > 0 {
-			c := evRun.s*hop + W/2
-			lo := clampInt(c-W, W, n-W)
-			hi := clampInt(c+W, W, n-W)
-			bestJ := math.Inf(-1)
-			start = clampInt(c, 0, n)
-			for x := lo; x <= hi; x++ {
-				if j := math.Abs(meanRange(x, x+W) - meanRange(x-W, x)); j > bestJ {
-					bestJ, start = j, x
+		// 常规事件：在短时平滑的偏离曲线上做“阈值穿越”定位。
+		// 故障电流可能因直流分量/电弧呈斜坡上升（不是单样本阶跃），此时相邻整周波窗差值最大点
+		// 会落在斜坡中后段而不是故障起始点；阈值穿越法能定位到偏离刚开始的时刻，
+		// 保证事件前参考窗（PreWin）落在真正的故障前正常段内。
+		ws := maxInt(4, W/8)
+		sm := make([]float64, n)
+		half := ws / 2
+		for i := 0; i < n; i++ {
+			lo := clampInt(i-half, 0, n)
+			hi := clampInt(i+half+1, 0, n)
+			sm[i] = (psPre[hi] - psPre[lo]) / float64(hi-lo)
+		}
+		cS := clampInt(evRun.s*hop, 0, n)
+		cE := clampInt((evRun.e-1)*hop+W, 0, n)
+		// 事件段与事件外段的偏离水平（中位数，抗单点异常）
+		inside := append([]float64(nil), sm[clampInt(cS+W/2, 0, n):clampInt(cE-W/2, 0, n)]...)
+		var outside []float64
+		if cS > 0 {
+			a := clampInt(cS-W, 0, n)
+			outside = append(outside, sm[a:cS]...)
+		}
+		if cE < n {
+			b := clampInt(cE+W, 0, n)
+			outside = append(outside, sm[cE:b]...)
+		}
+		okLevels := len(inside) >= ws && len(outside) >= 2
+		if okLevels {
+			sort.Float64s(inside)
+			sort.Float64s(outside)
+			inLvl := inside[len(inside)/2]
+			outLvl := outside[len(outside)/2]
+			sep := math.Abs(inLvl - outLvl)
+			if sep < math.Max(0.08, 0.25*math.Max(math.Abs(inLvl), math.Abs(outLvl))) {
+				okLevels = false
+			} else {
+				lowL, highL := outLvl, inLvl
+				if lowL > highL {
+					lowL, highL = highL, lowL
+				}
+				thr := lowL + 0.08*(highL-lowL)
+				insideAbove := inLvl > outLvl
+				inState := func(v float64) bool {
+					if insideAbove {
+						return v >= thr
+					}
+					return v <= thr
+				}
+				// 粗边界受“周波窗刚触到故障”影响最多提前/滞后约 W，搜索范围放到 ±W
+				lo, hi := clampInt(cS-W, 0, n-1), clampInt(cS+W, 0, n-1)
+				found := false
+				for x := lo; x <= hi; x++ {
+					run := 0
+					for t := x; t <= hi && t-x < ws/2; t++ {
+						if inState(sm[t]) {
+							run++
+						}
+					}
+					if run >= 2 {
+						start, found = x, true
+						break
+					}
+				}
+				if !found {
+					start = cS
+				} else if start-half > 0 {
+					start -= half // 补偿平滑窗中心滞后
+				}
+				// 终点：向后扫描找最后一个仍处于事件态的样本
+				if evRun.e >= K || cE >= n {
+					end = n
+				} else {
+					elo, ehi := clampInt(cE-2*W, 0, n-1), clampInt(cE+W/2, 0, n-1)
+					end = cE
+					for x := ehi; x >= elo; x-- {
+						if inState(sm[x]) {
+							end = clampInt(x+half+1, 0, n)
+							break
+						}
+					}
 				}
 			}
 		}
-		// 终点：粗估 (kLast)*hop + W/2，±W 内找跳变最大点
-		if evRun.e < K {
-			c := (evRun.e-1)*hop + W/2
-			lo := clampInt(c-W, 0, n-W)
-			hi := clampInt(c+W, 0, n-W)
-			bestJ := math.Inf(-1)
-			end = clampInt(c, 0, n)
-			for x := lo; x <= hi; x++ {
-				if j := math.Abs(meanRange(x-W, x) - meanRange(x, x+W)); j > bestJ {
-					bestJ, end = j, x
+		if !okLevels {
+			// 兜底：整周波窗跳变最大准则
+			if evRun.s > 0 {
+				c := evRun.s*hop + W/2
+				lo := clampInt(c-W, W, n-W)
+				hi := clampInt(c+W, W, n-W)
+				bestJ := math.Inf(-1)
+				start = clampInt(c, 0, n)
+				for x := lo; x <= hi; x++ {
+					if j := math.Abs(meanRange(x, x+W) - meanRange(x-W, x)); j > bestJ {
+						bestJ, start = j, x
+					}
+				}
+			}
+			if evRun.e < K {
+				c := (evRun.e-1)*hop + W/2
+				lo := clampInt(c-W, 0, n-W)
+				hi := clampInt(c+W, 0, n-W)
+				bestJ := math.Inf(-1)
+				end = clampInt(c, 0, n)
+				for x := lo; x <= hi; x++ {
+					if j := math.Abs(meanRange(x-W, x) - meanRange(x, x+W)); j > bestJ {
+						bestJ, end = j, x
+					}
 				}
 			}
 		}
@@ -893,7 +1096,7 @@ func detectEvent(rec *Record, m Mapping) EventInfo {
 	start = clampInt(start, 0, n)
 	end = clampInt(end, 0, n)
 	if debugDetect {
-		fmt.Printf("  [refine] start=%d end=%d\n", start, end)
+		fmt.Printf("  [refine] start=%d (t=%.2fms) end=%d (t=%.2fms)\n", start, rec.TimesMs[start]-rec.TriggerOfsMs, end, rec.TimesMs[maxInt(0, end-1)]-rec.TriggerOfsMs)
 	}
 	if end-start < 4 {
 		return ev
@@ -1199,6 +1402,33 @@ func ratioOrZero(a, b float64) float64 {
 	return a / b
 }
 
+// dataQualityNotes 生成数据条件说明：派生相电压、PT 断线缺失相、电子式电流通道单位、接线校正。
+func dataQualityNotes(rec *Record, m Mapping, broken []string, corr Correction) []string {
+	var notes []string
+	if rec.DerivedNote != "" {
+		notes = append(notes, rec.DerivedNote)
+	}
+	if len(broken) > 0 {
+		notes = append(notes, fmt.Sprintf("检测到 %s 相电压通道整份录波几乎无电压（疑似 PT 损坏 / 保险熔断 / 通道未接入），已将该相剔除出电压判据与派生零序；故障判断主要依据电流突增，电压跌落仅作辅助参考", strings.Join(broken, "、")))
+	}
+	var nonAmp []string
+	for _, r := range []ChannelRole{RoleIA, RoleIB, RoleIC, RoleI0} {
+		if ch := m[r]; ch >= 0 && ch < len(rec.Analog) {
+			u := strings.TrimSpace(rec.Analog[ch].Unit)
+			if u != "" && !isCurrentUnit(u) {
+				nonAmp = append(nonAmp, rec.Analog[ch].Name+"("+u+")")
+			}
+		}
+	}
+	if len(nonAmp) > 0 {
+		notes = append(notes, fmt.Sprintf("电流通道 %s 的工程单位不是 A（常见于电子式互感器/二次回路以电压信号输出电流，如 600A:1V）；程序按“电流相对故障前的变化率”判别故障，界面电流数值仍为通道原始标度值，未换算为一次电流", strings.Join(nonAmp, "、")))
+	}
+	if !corr.Empty() {
+		notes = append(notes, "分析已启用接线校正（"+corr.Describe()+"）；波形显示仍为原始采样通道，判据数值均为校正后的等效值")
+	}
+	return notes
+}
+
 // AnalyzeRecord 对整份录波做自动事件检测与故障诊断（含接线校正）。
 func AnalyzeRecord(rec *Record, rawMapping Mapping, corr Correction) *FullAnalysis {
 	if rawMapping == nil {
@@ -1206,6 +1436,19 @@ func AnalyzeRecord(rec *Record, rawMapping Mapping, corr Correction) *FullAnalys
 	}
 	rawMapping = sanitizeMapping(rawMapping, len(rec.Analog))
 	arec, m := ApplyCorrection(rec, rawMapping, corr)
+	// 识别 PT 损坏/未接入导致整份录波几乎无电压的相电压通道：从分析映射剔除，
+	// 避免被误当成接地故障、电压扰动或用于派生零序；后续结论主要依据电流特征。
+	var voltBroken []string
+	if dead := deadPhaseVoltagesEx(arec, m); len(dead) > 0 {
+		roles := []ChannelRole{RoleUA, RoleUB, RoleUC}
+		names := []string{"A", "B", "C"}
+		for _, i := range dead {
+			if m[roles[i]] >= 0 {
+				m[roles[i]] = -1
+			}
+			voltBroken = append(voltBroken, names[i])
+		}
+	}
 
 	fs, f0 := arec.SampleRate, arec.LineFreq
 	n := arec.SampleCount
@@ -1216,8 +1459,9 @@ func AnalyzeRecord(rec *Record, rawMapping Mapping, corr Correction) *FullAnalys
 
 	res := &FullAnalysis{
 		File: rec.Path, Correction: corr, CorrectionT: corr.Describe(),
-		Mapping: m, RawMapping: rawMapping,
-		Seq: &SeqMetrics{}, Channels: []ChanMetrics{},
+		Mapping: m, RawMapping: rawMapping, VoltBroken: voltBroken,
+		DerivedNote: rec.DerivedNote,
+		Seq:         &SeqMetrics{}, Channels: []ChanMetrics{},
 	}
 	res.Warnings = append(res.Warnings, rec.Warnings...)
 	res.Diagnosis = Diagnosis{Criteria: []Criterion{}, Notes: []string{}, Features: map[string]float64{}}
@@ -1254,10 +1498,7 @@ func AnalyzeRecord(rec *Record, rawMapping Mapping, corr Correction) *FullAnalys
 		res.AnalysisWin = WinRange{I1: 0, I2: n, T1: arec.TimesMs[0] - arec.TriggerOfsMs, T2: arec.TimesMs[n-1] - arec.TriggerOfsMs, Ms: arec.DurationMs}
 		res.Channels = windowChannelMetrics(arec, 0, n)
 		res.Seq, res.Zero = computeSeqAndZero(arec, m, 0, n)
-		notes := []string{}
-		if !corr.Empty() {
-			notes = append(notes, "分析已启用接线校正（"+corr.Describe()+"）；波形显示仍为原始采样通道")
-		}
+		notes := dataQualityNotes(arec, m, voltBroken, corr)
 		diag := Diagnosis{
 			Category: "normal", Type: "正常 / 无明显扰动", Short: "正常", Confidence: 0.88, Level: "高", FaultPhases: "—",
 			Direction: Direction{Result: "不适用", Label: "—"},
@@ -1339,6 +1580,7 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 	hasCurr := res.Nominal.HasCurr
 	phaseZero := res.Nominal.PhaseZero
 	voltRel := hasVolt && unomOK && !phaseZero
+	unomUsable := unomOK && !phaseZero
 
 	cm := func(role ChannelRole) ChanMetrics {
 		if ch := m[role]; ch >= 0 && ch < len(mc) {
@@ -1369,24 +1611,38 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 			u0Meas, i0Meas = zero.U0, zero.I0
 		}
 	}
+	// 零序量优先采用实测零序通道；仅在无实测零序通道（或实测通道被零序互感器/极性异常影响需对照时）
+	// 才用三相派生值兜底。实测与派生差异很大时界面会给出核查提示，但不让派生值覆盖实测值去触发接地判据。
 	u0Eff := u0Meas
-	if zero != nil && zero.HasDerived && zero.DU0 > u0Eff {
-		u0Eff = zero.DU0
+	if zero != nil && zero.HasDerived && zero.DU0 > 0 {
+		// 实测零序显著时优先实测；实测通道接近零而派生值明显（可能零序通道未接入/损坏）才改用派生值
+		if m[RoleU0] < 0 || zero.DU0 > 50*u0Meas {
+			u0Eff = zero.DU0
+		}
 	}
 	i0Eff := i0Meas
-	if zero != nil && zero.HasDerived && zero.DI0 > i0Eff {
-		i0Eff = zero.DI0
+	if zero != nil && zero.HasDerived && zero.DI0 > 0 {
+		if m[RoleI0] < 0 || zero.DI0 > 50*i0Meas {
+			i0Eff = zero.DI0
+		}
 	}
 	u0Ratio := 0.0
-	if voltRel {
+	if unomUsable {
 		u0Ratio = u0Eff / unom
 	}
 
-	// 事件前参考
-	preU0 := 0.0
+	// 事件前参考（零序电压/电流水平）
+	preU0, preI0 := 0.0, 0.0
 	if res.PreWin != nil {
-		if _, pz := computeSeqAndZero(rec, m, res.PreWin.I1, res.PreWin.I2); pz != nil {
+		if ps, pz := computeSeqAndZero(rec, m, res.PreWin.I1, res.PreWin.I2); pz != nil {
 			preU0 = pz.U0
+			if pz.I0 > 0 {
+				preI0 = pz.I0
+			} else {
+				preI0 = pz.DI0
+			}
+		} else if ps != nil && ps.IValid {
+			preI0 = ps.I0
 		}
 	}
 
@@ -1395,13 +1651,10 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 		Value: fmt.Sprintf("t = %s ~ %s ms（时长 %s ms，能量显著度 %.2f）", fmtNum(ev.T1), fmtNum(ev.T2), fmtNum(ev.DurationMs), ev.Strength),
 		Judge: "能量曲线显著变化",
 	}}
-	notes := []string{}
+	notes := dataQualityNotes(rec, m, res.VoltBroken, corr)
 	if zero != nil && zero.HasDerived && zero.Source == "measured" && zero.I0 > 0 && zero.DI0 > 0 &&
 		math.Abs(zero.I0-zero.DI0) > 0.5*math.Max(zero.I0, zero.DI0) {
 		notes = append(notes, fmt.Sprintf("零序电流实测通道（%s）与三相派生零序电流（%s）差异较大，请核查零序通道接线、极性及变比；方向判别优先采用实测零序通道", fmtNum(zero.I0), fmtNum(zero.DI0)))
-	}
-	if !corr.Empty() {
-		notes = append(notes, "分析已启用接线校正（"+corr.Describe()+"）；波形显示仍为原始采样通道，判据数值均为校正后的等效值")
 	}
 	if !res.Nominal.UNomValid && hasVolt {
 		notes = append(notes, "三相电压通道幅值接近零，无法估计额定电压：接地判据改用零序电压/电流的相对突变量，弧光判别仍可用")
@@ -1420,7 +1673,7 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 		Judge: "跳过起始暂态，取稳态段作基波/谐波测量",
 	})
 
-	// ---- 电流特征量 ----
+	// ---- 电流特征量（相对故障前突增为主，兼容二次小电流 / 电子式电压输出型电流） ----
 	Ipk, Imin := 0.0, math.Inf(1)
 	for _, v := range iFund {
 		if v > Ipk {
@@ -1430,37 +1683,54 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 			Imin = v
 		}
 	}
+	// 故障前电流基线：优先事件前参考窗（PreWin），无则用事件后稳态窗
 	Ibase := 0.0
 	for _, r := range iRoles {
 		if c, ok := pre[r]; ok && c.RMS > Ibase {
 			Ibase = c.RMS
 		}
 	}
-	if Ibase <= 1e-6 {
+	if Ibase <= 1e-9 {
 		for _, r := range iRoles {
 			if c, ok := post[r]; ok && c.RMS > Ibase {
 				Ibase = c.RMS
 			}
 		}
 	}
+	hasPreI := res.PreWin != nil && Ibase > 1e-9
+	iRise := 0.0
+	if hasPreI && Ipk > 1e-12 {
+		iRise = Ipk / Ibase
+	}
+	// 电流突变：峰值相电流达到故障前的 2 倍以上（与电流绝对量纲无关；电子式 600A:1V 时同样成立）。
+	// 同时要求达到一个很小的物理下限，避免把微安级噪声/泄露电流的倍数放大误判为短路（例如电压扰动时的伴生小电流）。
+	absFloor := 0.05
+	for _, r := range iRoles {
+		if ch := m[r]; ch >= 0 && ch < len(rec.Analog) {
+			if f := currentAbsFloor(rec.Analog[ch].Unit); f < absFloor {
+				absFloor = f
+			}
+		}
+	}
+	curJump := hasPreI && Ipk >= 2.0*Ibase && Ipk >= absFloor
+	// 故障相：按相对最大相的占比确定，不再要求绝对幅值 ≥ 0.6
 	active := make([]bool, 3)
 	nActive := 0
 	for i := range iFund {
-		if iFund[i] >= 0.45*Ipk && iFund[i] >= 0.6 {
+		if Ipk > 1e-9 && iFund[i] >= 0.45*Ipk {
 			active[i] = true
 			nActive++
 		}
 	}
-	preLoaded := false
-	for _, r := range iRoles {
-		if c, ok := pre[r]; ok && c.RMS > 0.3*Ipk && c.RMS > 0.6 {
-			preLoaded = true
-		}
-	}
-	overPattern := Ipk >= 1.0 && nActive >= 1 && nActive < 3 && (!preLoaded || Ibase < 0.5*Ipk)
-	overBalanced := Ipk >= 1.0 && nActive == 3 && Ibase > 0.2 && Ipk >= 2.0*Ibase
+	preLoaded := hasPreI && Ibase > 0.35*Ipk
+	// 无故障前参考窗的传统录波：保留绝对电流门槛（兼容“起点即故障”的录波）
+	legacyOverPattern := !hasPreI && Ipk >= 1.0 && nActive >= 1 && nActive < 3 && !preLoaded
+	legacyOverBalanced := !hasPreI && Ipk >= 1.0 && nActive == 3 && Ibase > 0.2 && Ipk >= 2.0*Ibase
+	overPattern := (curJump && nActive >= 1 && nActive < 3) || legacyOverPattern
+	overBalanced := (curJump && nActive == 3) || legacyOverBalanced
+	over := overPattern || overBalanced
 
-	// ---- 电压暂降/暂升 ----
+	// ---- 电压特征（仅作辅助评分，不单独触发短路判据） ----
 	maxVoltFund := 0.0
 	for _, v := range uEff {
 		if v > maxVoltFund {
@@ -1475,6 +1745,7 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 		voltAllMax = u0Eff
 	}
 	maxDip, maxSwell, dipPhase := 0.0, 0.0, ""
+	dipMask := [3]bool{}
 	if voltRel {
 		for i := range uEff {
 			ratio := uEff[i] / unom
@@ -1484,28 +1755,28 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 			if ratio-1 > maxSwell {
 				maxSwell = ratio - 1
 			}
+			if uEff[i] < 0.82*unom {
+				dipMask[i] = true
+			}
 		}
-	}
-	over := overPattern || overBalanced
-	if !over && Ipk >= 1.0 && nActive == 3 && Ibase <= 0.2 && maxDip >= 0.25 {
-		over, overBalanced = true, true
 	}
 
 	// ---- 零序（接地）判据 ----
 	groundVolt := false
-	if voltRel {
+	if unomUsable {
+		// 相电压（含两相健康、由线电压派生等情况）：以 U0 占额定相电压比例判断
 		groundVolt = u0Ratio >= 0.15
+		if !groundVolt && res.Nominal.HasU0 && preU0 > 1e-6 && u0Eff >= 4*preU0 && u0Eff >= 0.08*unom {
+			groundVolt = true
+		}
 	} else if res.Nominal.HasU0 {
-		// 相电压不可用：以零序电压通道相对于事件前/全记录水平的突增判断
+		// 无可用相电压（仅零序通道）：以零序电压相对全记录/事件前水平的突增判断
 		switch {
 		case preU0 > 1e-6 && u0Meas >= 0.1*res.Nominal.U0PeakRef && u0Meas >= 3*preU0:
 			groundVolt = true
 		case preU0 <= 1e-6 && u0Meas >= 0.5*res.Nominal.U0PeakRef && u0Meas > 1e-6:
 			groundVolt = true
 		}
-	}
-	if !groundVolt && preU0 > 1e-6 && u0Eff >= 4*preU0 && u0Eff > 1e-6 && voltRel {
-		groundVolt = true
 	}
 
 	zdir := judgeZeroDirection(zero)
@@ -1521,8 +1792,8 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 
 	evDurMs := ev.DurationMs
 
-	// 分支 0：弱信号（电压、电流幅值都极小，如自检/通道噪声/小信号试验）
-	if iAllMax < 0.6 && (!hasVolt && !res.Nominal.HasU0 || voltAllMax < 5.0) {
+	// 分支 0：弱信号（电压、电流幅值都极小，且电流无突增，如自检/通道噪声/小信号试验）
+	if !over && !curJump && iAllMax < 0.6 && ((!hasVolt && !res.Nominal.HasU0) || voltAllMax < 5.0) {
 		d.Category = "weak"
 		if evDurMs > 60 {
 			d.Type = "弱信号扰动（电流、电压幅值极小，无典型故障特征）"
@@ -1547,7 +1818,7 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 	}
 
 	// 分支 1：瞬时脉冲
-	if evDurMs <= 25.0 && ev.CoarseMs <= 42.0 && !over && Ipk < 1.0 {
+	if evDurMs <= 25.0 && ev.CoarseMs <= 42.0 && !over {
 		d.Category = "impulse"
 		d.Type = "瞬时脉冲扰动"
 		d.Short = "瞬时脉冲"
@@ -1632,7 +1903,8 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 
 	// 分支 3：小电流接地（零序电压显著、无两相及以上故障电流）
 	singlePhaseHV := over && nActive == 1 && Ipk >= 30
-	if groundVolt && !singlePhaseHV && !(over && nActive >= 2) && iAllMax >= 0.6 {
+	groundCurOK := iAllMax >= 0.6 || curJump || (res.PreWin != nil && i0Eff > 1e-6 && i0Eff >= 3*preI0+1e-12)
+	if groundVolt && !singlePhaseHV && !(over && nActive >= 2) && groundCurOK {
 		arcScore := res.Arc.Score
 		groundType, typeName, shortName := "resistance", "单相接地（过渡电阻较大）", "单相接地"
 		switch {
@@ -1741,27 +2013,19 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 	}
 
 	// =====================================================================
-	// 分支 4：短路类（过流 / 电压明显跌落）
+	// 分支 4：短路类（以电流突增为主判据；电压跌落/零序仅作辅助评分与接地性质校核）
 	// =====================================================================
-	if over || (maxDip >= 0.25 && voltRel && Ibase > 0.2 && Ipk >= 1.8*Ibase) {
+	if over {
 		faultPhases := []int{}
-		if over {
-			for i := range iFund {
-				if active[i] {
-					faultPhases = append(faultPhases, i)
-				}
-			}
-		} else {
-			// 仅由“电压明显跌落 + 电流较故障前增大”进入：故障相由电压跌落确定，避免把健全相负荷电流误计为故障相
-			for i := range uEff {
-				if uEff[i] < 0.8*unom {
-					faultPhases = append(faultPhases, i)
-				}
+		for i := range iFund {
+			if active[i] {
+				faultPhases = append(faultPhases, i)
 			}
 		}
+		// 极端情况：电流占比无法区分相别时，才退回用电压跌落辅助定位
 		if len(faultPhases) == 0 && voltRel {
 			for i := range uEff {
-				if uEff[i] < 0.75*unom {
+				if dipMask[i] {
 					faultPhases = append(faultPhases, i)
 				}
 			}
@@ -1777,7 +2041,19 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 		d.FaultPhases = phStr
 
 		// 接地短路需同时具备零序电压与零序电流（小电流接地系统两相短路也可能出现 U0，但无 I0 通路）
-		groundInvolved := (groundVolt || u0Ratio >= 0.12) && i0Eff >= 0.08*Ipk
+		groundInvolved := (groundVolt || (unomUsable && u0Ratio >= 0.12)) && i0Eff >= 0.08*Ipk
+		if !hasVolt && !res.Nominal.HasU0 {
+			// 完全无电压通道（PT 全损坏/未接入）时，用三相派生零序电流辅助区分接地与相间
+			di0 := 0.0
+			if zero != nil && zero.DI0 > 0 {
+				di0 = zero.DI0
+			} else if seq != nil && seq.IValid {
+				di0 = seq.I0
+			} else {
+				di0 = i0Eff
+			}
+			groundInvolved = di0 >= 0.15*Ipk
+		}
 		cat, typ, shortName := "short_other", "短路（相别不确定）", "短路"
 		switch len(faultPhases) {
 		case 1:
@@ -1800,32 +2076,66 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 			}
 		}
 
-		conf := 0.82
+		// ---- 置信度：以电流突增证据为主，电压跌落仅作辅助加减分 ----
+		conf := 0.80
+		if curJump {
+			switch {
+			case iRise >= 5:
+				conf = 0.84
+			case iRise >= 3:
+				conf = 0.80
+			default:
+				conf = 0.72
+			}
+		} else {
+			// 无故障前参考窗（录波起点即故障）：仅按绝对电流与相别特征
+			conf = 0.74
+		}
 		noVoltDip := voltRel && maxDip < 0.08
 		if noVoltDip {
-			notes = append(notes, "三相电压基本对称且无明显跌落，与相间短路的理论特征不完全一致：可能为二次加量/保护动作试验，或电压取自不受该故障影响的母线；故障类型主要依据电流特征判定")
-			conf = 0.56
+			notes = append(notes, "电流特征已判为短路，但三相电压基本无跌落：电压只作辅助评分、不改变电流判据；可能是二次加量/保护传动试验、电压取自不受该故障影响的母线或 PT 回路异常，建议结合现场信息复核")
+			conf -= 0.16
+		} else if voltRel && maxDip >= 0.15 {
+			// 电压跌落作为辅助加分：跌落相与电流故障相基本一致时加分更多
+			consistent := false
+			for _, i := range faultPhases {
+				if dipMask[i] {
+					consistent = true
+				}
+			}
+			if consistent {
+				conf += 0.05
+			} else {
+				conf += 0.01
+			}
 		}
 		if !voltRel {
-			notes = append(notes, "三相电压通道不可用或幅值异常，无法用电压跌落与零序电压校核故障相别及接地性质")
-			conf -= 0.12
+			if len(res.VoltBroken) > 0 {
+				conf -= 0.05
+				notes = append(notes, "存在电压通道缺失（见上），电压跌落/零序电压校核仅部分可用；故障类型与相别依据电流突增判定")
+			} else {
+				notes = append(notes, "无完整三相电压信息，电压跌落仅作辅助参考，无法用电压校核故障相别与接地性质；结论依据电流突增与相别占比判定")
+				conf -= 0.06
+			}
 		}
 
 		if hasCurr {
 			overTxt := "存在过流"
-			if res.PreWin != nil && Ibase > 1e-6 {
+			if curJump && Ibase > 1e-9 {
+				overTxt = fmt.Sprintf("较事件前增大 %.1f 倍（事件前 %s → 分析窗 %s），属电流突增", iRise, fmtNum(Ibase), fmtNum(Ipk))
+			} else if res.PreWin != nil && Ibase > 1e-9 {
 				overTxt = fmt.Sprintf("为事件前负荷电流 %s 的 %.1f 倍", fmtNum(Ibase), Ipk/Ibase)
-			} else if Ibase > 1e-6 {
+			} else if Ibase > 1e-9 {
 				overTxt = fmt.Sprintf("远大于事件后稳态电流 %s", fmtNum(Ibase))
 			}
 			crit = append(crit, Criterion{Name: "故障相电流", Value: fmt.Sprintf("A %s / B %s / C %s（基波有效值，最大 %s）", fmtNum(iFund[0]), fmtNum(iFund[1]), fmtNum(iFund[2]), fmtNum(Ipk)), Judge: fmt.Sprintf("%s电流显著，%s", phStr, overTxt), Level: "ok"})
 		}
 		if voltRel {
-			lvl, j := "ok", fmt.Sprintf("故障相电压最低跌落 %s%%", fmtNum(maxDip*100))
+			lvl, j := "ok", fmt.Sprintf("最大跌落 %s%%（辅助评分：与电流突增判据一致）", fmtNum(maxDip*100))
 			if maxDip < 0.08 {
-				lvl, j = "warn", "电压基本无跌落（与典型短路不符，需注意试验或电压回路因素）"
+				lvl, j = "warn", "电压基本无跌落（仅作辅助参考，不否定电流突增判据）"
 			}
-			crit = append(crit, Criterion{Name: "三相电压", Value: fmt.Sprintf("A %s / B %s / C %s（Un = %s，最大跌落 %s %s）", fmtNum(uEff[0]), fmtNum(uEff[1]), fmtNum(uEff[2]), fmtNum(unom), fmtNum(maxDip*100)+"%", phaseName[maxInt(0, indexOf(dipPhase))]), Judge: j, Level: lvl})
+			crit = append(crit, Criterion{Name: "三相电压（辅助）", Value: fmt.Sprintf("A %s / B %s / C %s（Un = %s，最大跌落 %s %s）", fmtNum(uEff[0]), fmtNum(uEff[1]), fmtNum(uEff[2]), fmtNum(unom), fmtNum(maxDip*100)+"%", phaseName[maxInt(0, indexOf(dipPhase))]), Judge: j, Level: lvl})
 		}
 		zeroJudge := "零序电压很小，无接地通路特征 → 相间故障"
 		if groundInvolved {
@@ -1836,21 +2146,29 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 			zeroTxt = fmt.Sprintf("U0 = %s（实测）/ %s（三相派生），I0 = %s（实测）/ %s（三相派生）", fmtNum(zero.U0), fmtNum(zero.DU0), fmtNum(zero.I0), fmtNum(zero.DI0))
 		}
 		crit = append(crit, Criterion{Name: "零序分量", Value: zeroTxt, Judge: zeroJudge, Level: "ok"})
+		// 短路故障一律按区内认定：现场出现“区外”多由开关进/出线侧安装方向或 CT 极性导致，
+		// 正序/零序功率方向仅作参考，不参与短路的区内/区外结论。
 		if pdir.Applicable {
-			crit = append(crit, Criterion{Name: "正序功率方向", Value: fmt.Sprintf("φ = ∠U1 − ∠I1 = %s°，cosφ = %s", fmtNum(pdir.Phi), fmtNum(pdir.Cos)), Judge: pdir.Basis, Level: pickLevel(pdir.Result)})
-			d.Direction = pdir
+			crit = append(crit, Criterion{Name: "正序功率方向（参考）", Value: fmt.Sprintf("φ = ∠U1 − ∠I1 = %s°，cosφ = %s", fmtNum(pdir.Phi), fmtNum(pdir.Cos)), Judge: "短路故障按区内认定；方向角仅作参考，反向多由断路器安装方向 / CT 极性导致，可用「进出线接反」校正核对", Level: "info"})
 		}
 		if zeroUsable && groundInvolved {
-			crit = append(crit, Criterion{Name: "零序功率方向", Value: fmt.Sprintf("φ0 = %s°，P0 = %s，Q0 = %s", fmtNum(zero.Phi), fmtNum(zero.P), fmtNum(zero.Q)), Judge: zdir.Basis, Level: pickLevel(zdir.Result)})
-			if d.Direction.Result == "不适用" || !d.Direction.Applicable {
-				d.Direction = zdir
-			}
+			crit = append(crit, Criterion{Name: "零序功率方向（参考）", Value: fmt.Sprintf("φ0 = %s°，P0 = %s，Q0 = %s", fmtNum(zero.Phi), fmtNum(zero.P), fmtNum(zero.Q)), Judge: "短路故障按区内认定；零序方向仅作参考，不否定区内结论", Level: "info"})
 		}
-		// 正向/反向过流补充说明（相别与零序）
-		dirTxt := "方向待定"
-		if d.Direction.Result == "区内" || d.Direction.Result == "区外" {
-			dirTxt = d.Direction.Label
+		dirRef := ""
+		if pdir.Applicable {
+			dirRef = fmt.Sprintf("正序方向参考 φ = %s°（cosφ = %s）", fmtNum(pdir.Phi), fmtNum(pdir.Cos))
 		}
+		d.Direction = Direction{
+			Applicable: true,
+			Result:     "区内",
+			Label:      "区内故障",
+			Method:     "短路区内认定",
+			Phi:        pdir.Phi,
+			Cos:        pdir.Cos,
+			Strength:   pdir.Strength,
+			Basis:      "短路故障按区内认定，不以功率方向判为区外；" + dirRef + "。若方向呈反向，多为开关进/出线侧安装方向或 CT 极性所致，可用「进出线接反」校正核对相别与接线。",
+		}
+		dirTxt := "区内故障"
 
 		volTxt := "电压通道不可用"
 		if voltRel {
@@ -1858,17 +2176,24 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 		}
 		caveat := ""
 		if noVoltDip {
-			caveat = "；但三相电压无明显跌落，需注意该录波可能来自二次加量/保护传动试验或电压回路取自母线，建议结合现场信息复核"
+			caveat = "；但三相电压无明显跌落，电压仅作辅助评分，需注意该录波可能来自二次加量/保护传动试验、PT 回路异常或电压取自母线，建议结合现场信息复核"
 		}
 		if !voltRel {
-			caveat = "；电压通道异常，结论仅依据电流特征"
+			caveat = "；电压信息不完整（缺失/异常），电压仅作辅助参考，结论以电流突增为主"
+		}
+		riseTxt := ""
+		if curJump && iRise >= 1.2 {
+			riseTxt = fmt.Sprintf("（较事件前增大 %.1f 倍）", iRise)
 		}
 		d.Category, d.Type, d.Short = cat, typ, shortName
-		d.Summary = fmt.Sprintf("t≈%s ms 起 %s 电流突增至基波 %s / %s / %s（最大 %s），%s，%s，判为%s，%s（%s）%s。", fmtNum(ev.T1), phStr, fmtNum(iFund[0]), fmtNum(iFund[1]), fmtNum(iFund[2]), fmtNum(Ipk), volTxt, zeroJudgeLabel(groundInvolved), typ, dirTxt, d.Direction.Method, caveat)
+		d.Summary = fmt.Sprintf("t≈%s ms 起 %s 电流突增%s至基波 %s / %s / %s（最大 %s），%s，%s，判为%s，%s（短路按区内认定）%s。", fmtNum(ev.T1), phStr, riseTxt, fmtNum(iFund[0]), fmtNum(iFund[1]), fmtNum(iFund[2]), fmtNum(Ipk), volTxt, zeroJudgeLabel(groundInvolved), typ, dirTxt, caveat)
 		d.Criteria, d.Notes = crit, notes
 		d.Confidence = clamp(conf, 0.25, 0.95)
 		d.Level = levelOf(d.Confidence)
-		d.Features = map[string]float64{"iPk": Ipk, "iBase": Ibase, "maxDip": maxDip, "u0Ratio": u0Ratio, "iA": iFund[0], "iB": iFund[1], "iC": iFund[2]}
+		d.Features = map[string]float64{"iPk": Ipk, "iBase": Ibase, "iRise": iRise, "maxDip": maxDip, "u0Ratio": u0Ratio, "iA": iFund[0], "iB": iFund[1], "iC": iFund[2]}
+		if curJump {
+			d.Features["curJump"] = 1
+		}
 		return d
 	}
 
@@ -1884,7 +2209,7 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 		}
 		if idxZero >= 0 {
 			a1, a2 := (idxZero+1)%3, (idxZero+2)%3
-			if iFund[a1] > 0.35*Ipk && iFund[a2] > 0.35*Ipk && Ipk >= 0.3 {
+			if iFund[a1] > 0.35*Ipk && iFund[a2] > 0.35*Ipk && Ipk > 1e-9 {
 				d.Category = "open_line"
 				d.Type = "单相断线（非全相运行）"
 				d.Short = "断线"
@@ -1904,7 +2229,7 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 	// =====================================================================
 	// 分支 6：电压扰动 / 弱信号
 	// =====================================================================
-	if !over && Ipk < 1.0 {
+	if !over {
 		d.FaultPhases = "—"
 		if voltRel && maxVoltFund >= 5.0 && (maxSwell >= 0.15 || maxDip >= 0.15) {
 			d.Category = "voltage_disturbance"
@@ -1917,7 +2242,7 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 				d.Type, d.Short = "电压暂升（电流无明显变化）", "电压暂升"
 			}
 			crit = append(crit, Criterion{Name: "三相电压", Value: fmt.Sprintf("A %s / B %s / C %s（Un = %s）", fmtNum(uEff[0]), fmtNum(uEff[1]), fmtNum(uEff[2]), fmtNum(unom)), Judge: fmt.Sprintf("最大跌落 %s%%（%s相）、最大升高 %s%%", fmtNum(maxDip*100), dipPhase, fmtNum(maxSwell*100)), Level: "warn"})
-			crit = append(crit, Criterion{Name: "三相电流", Value: fmt.Sprintf("A %s / B %s / C %s（基波有效值，均 < 1）", fmtNum(iFund[0]), fmtNum(iFund[1]), fmtNum(iFund[2])), Judge: "无明显故障电流，不符合相间短路", Level: "ok"})
+			crit = append(crit, Criterion{Name: "三相电流", Value: fmt.Sprintf("A %s / B %s / C %s（基波有效值）", fmtNum(iFund[0]), fmtNum(iFund[1]), fmtNum(iFund[2])), Judge: "无明显故障电流突增，不符合相间短路", Level: "ok"})
 			d.Direction = Direction{Result: "不适用", Label: "—"}
 			d.Summary = fmt.Sprintf("三相电压最大跌落 %s%%（%s相）、最大升高 %s%%，但三相电流无明显故障电流（最大基波 %s），不符合短路故障特征；可能为 PT 二次回路异常、系统电压扰动或非故障相电压升高。", fmtNum(maxDip*100), dipPhase, fmtNum(maxSwell*100), fmtNum(Ipk))
 			d.Criteria, d.Notes = crit, notes
@@ -1950,7 +2275,7 @@ func classify(rec *Record, m Mapping, res *FullAnalysis, mc []ChanMetrics,
 			crit = append(crit, Criterion{Name: "零序电压", Value: fmt.Sprintf("%s（全记录最大周波有效值 %s）", fmtNum(u0Meas), fmtNum(res.Nominal.U0PeakRef)), Judge: "幅值很小，未达接地判据", Level: "info"})
 		}
 		if hasCurr {
-			crit = append(crit, Criterion{Name: "三相电流", Value: fmt.Sprintf("A %s / B %s / C %s（基波有效值）", fmtNum(iFund[0]), fmtNum(iFund[1]), fmtNum(iFund[2])), Judge: "最大相电流 < 1，未达故障电流水平", Level: "info"})
+			crit = append(crit, Criterion{Name: "三相电流", Value: fmt.Sprintf("A %s / B %s / C %s（基波有效值）", fmtNum(iFund[0]), fmtNum(iFund[1]), fmtNum(iFund[2])), Judge: "电流幅值小且无突然增大，未达故障电流突增判据", Level: "info"})
 		}
 		d.Direction = Direction{Result: "不适用", Label: "—"}
 		d.Summary = fmt.Sprintf("检测到幅值变化（持续约 %s ms），但三相电流最大仅 %s、零序量未达接地判据，可能为装置自检、小信号试验或负荷小幅波动，未识别为故障。", fmtNum(evDurMs), fmtNum(Ipk))
@@ -2044,6 +2369,18 @@ func AnalyzeRegion(rec *Record, rawMapping Mapping, corr Correction, i1, i2 int)
 		return nil, fmt.Errorf("选区太短（至少 4 个采样点）")
 	}
 	arec, m := ApplyCorrection(rec, rawMapping, corr)
+	// 与整份分析一致：剔除整份录波几乎无电压的相电压通道（PT 断线/未接入）
+	var brokenNames []string
+	if dead := deadPhaseVoltages(arec, m); len(dead) > 0 {
+		roles := []ChannelRole{RoleUA, RoleUB, RoleUC}
+		pnames := []string{"A", "B", "C"}
+		for _, i := range dead {
+			if m[roles[i]] >= 0 {
+				m[roles[i]] = -1
+				brokenNames = append(brokenNames, pnames[i])
+			}
+		}
+	}
 	mc := windowChannelMetrics(arec, i1, i2)
 	seq, zero := computeSeqAndZero(arec, m, i1, i2)
 	W := rec.SampleRate / rec.LineFreq
@@ -2057,6 +2394,9 @@ func AnalyzeRegion(rec *Record, rawMapping Mapping, corr Correction, i1, i2 int)
 	}
 	if !out.Valid {
 		out.Warnings = append(out.Warnings, fmt.Sprintf("选区仅 %.2f 个周波（不足 1 个周波），基波有效值、相位与谐波结果可能失真，有效值/峰值仍可信", out.Cycles))
+	}
+	if len(brokenNames) > 0 {
+		out.Warnings = append(out.Warnings, fmt.Sprintf("%s 相电压通道整份录波几乎无电压（疑似 PT 损坏/未接入），选区序分量与零序派生已忽略该相", strings.Join(brokenNames, "、")))
 	}
 	// 零序量显著性门限：零序电压/电流须至少达到同类型最大通道的 3%，否则视为噪声不给出零序功率方向
 	if zero != nil {

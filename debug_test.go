@@ -10,7 +10,7 @@ func TestDebugOne(t *testing.T) {
 	if os.Getenv("RECWAVE_DEBUG") == "" {
 		t.Skip()
 	}
-	for _, name := range []string{"BAY01_0235_20230228_145747_433", "BAY01_0376_20230824_153302_001", "BAY01_1762_20230816_111601_645"} {
+	for _, name := range []string{"BAY01_0347_20230707_104123_164", "BAY01_0109_20230515_145823_393"} {
 		f := filepath.Join(sampleDir(t), name+".cfg")
 		rec, err := LoadRecord(f)
 		if err != nil {

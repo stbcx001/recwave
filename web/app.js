@@ -114,8 +114,11 @@ function guessColor(name, unit, idx) {
   const raw = String(name || '');
   const n = raw.toUpperCase().replace(/[\s_\-]/g, '');
   const u = String(unit || '').trim().toUpperCase();
-  const isV = /^V|KV|伏/.test(u) || (!isCurrByUnit(u) && /^[UV]/.test(n));
-  const isI = isCurrByUnit(u) || (!isV && /^[IA]/.test(n));
+  // 电子式互感器电流可能以 V 输出：通道名 I 开头/含“电流”优先判为电流
+  const nameI = /^I/.test(n) || /电流/.test(raw);
+  const nameV = !nameI && (/^[UV]/.test(n) || /电压/.test(raw));
+  const isI = nameI || (!nameV && isCurrByUnit(u) && !/^V|KV|伏/.test(u));
+  const isV = !isI && (nameV || /^V|KV|伏/.test(u));
   // 零序：含“零”或 Z/0/3U/3I/UN/IN，且不是以 A/B/C 为相别字母的组合
   const isZero = /零/.test(raw) || /Z/.test(n) || /0/.test(n) || /^3[UI]/.test(n) || n === 'UN' || n === 'IN';
   if (isZero) return isI ? COL.I0 : COL.U0;
@@ -599,30 +602,44 @@ function drawWave() {
   ctx.font = '600 10.5px ' + sansFont;
   ctx.fillStyle = 'rgba(148,163,184,0.8)';
   if (!L.shownDig.length) {
-    ctx.fillText(rec.digital.length ? '开关量：无变位通道（点击“开关量”按钮查看全部）' : '无开关量通道', plotL, digTop + 8);
+    ctx.fillText(rec.digital.length ? '开关量：无变位通道（点击工具栏「开关量：变位」查看全部）' : '无开关量通道', plotL, digTop + 8);
   } else {
     // 标题行
-    ctx.fillText('开关量' + (L.digChans.length > L.shownDig.length ? `（显示前 ${L.shownDig.length}/${L.digChans.length} 个变位通道）` : ''), plotL, digTop + 3);
+    const digScope = state.showAllDigital
+      ? ` · 全部 ${L.shownDig.length}/${L.digChans.length} 路`
+      : (L.digChans.length > L.shownDig.length ? ` · 显示前 ${L.shownDig.length}/${L.digChans.length} 个变位通道` : ' · 变位通道');
+    ctx.fillText('开关量（1 绿 / 0 红）' + digScope, plotL, digTop + 3);
     const rowTop0 = digTop + L.digPadTop + 8;
+    const DIG_ON = '#4ade80', DIG_OFF = '#f87171', DIG_EDGE = 'rgba(226,232,240,0.7)';
     L.shownDig.forEach((dc, r) => {
       const ry = rowTop0 + r * L.digRowH, rh = L.digRowH - 2, dch = rec.digital[dc];
       ctx.fillStyle = '#cbd5e1'; ctx.font = '11px ' + sansFont; ctx.textBaseline = 'middle';
       ctx.fillText(dch.name, 12, ry + rh / 2 + 0.5);
       // 行背景
       ctx.fillStyle = 'rgba(148,163,184,0.05)'; ctx.fillRect(plotL, ry + 1, plotW, rh - 2);
-      // 阶梯波形
+      // 阶梯波形：按电平分段着色，1=绿、0=红，跳变处用亮线标出
       ctx.save(); ctx.beginPath(); ctx.rect(plotL, ry, plotW, rh); ctx.clip();
       const arr = rec.digitalData[dc];
       const hiY = ry + 3, loY = ry + rh - 3;
-      ctx.strokeStyle = '#5eead4'; ctx.lineWidth = 1.4; ctx.beginPath();
-      let started = false, prevY = loY;
+      ctx.lineWidth = 1.8;
+      let segStart = null, segVal = null;
+      const drawSeg = (x0, x1, val) => {
+        if (x0 == null || x1 == null) return;
+        ctx.strokeStyle = val ? DIG_ON : DIG_OFF;
+        ctx.beginPath(); ctx.moveTo(x0, val ? hiY : loY); ctx.lineTo(x1, val ? hiY : loY); ctx.stroke();
+      };
       for (let i = iL; i < iR; i++) {
-        const x = tToX(relT[i]), yv = arr[i] ? hiY : loY;
-        if (!started) { ctx.moveTo(x, yv); prevY = yv; started = true; }
-        else if (yv !== prevY) { ctx.lineTo(x, prevY); ctx.lineTo(x, yv); prevY = yv; }
+        const x = tToX(relT[i]), val = arr[i] ? 1 : 0;
+        if (segStart == null) { segStart = x; segVal = val; continue; }
+        if (val !== segVal) {
+          drawSeg(segStart, x, segVal);
+          ctx.strokeStyle = DIG_EDGE; ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.moveTo(x, segVal ? hiY : loY); ctx.lineTo(x, val ? hiY : loY); ctx.stroke();
+          ctx.lineWidth = 1.8;
+          segStart = x; segVal = val;
+        }
       }
-      if (started) ctx.lineTo(tToX(relT[Math.max(iL, iR - 1)]), prevY);
-      ctx.stroke();
+      if (segStart != null) drawSeg(segStart, tToX(relT[Math.max(iL, iR - 1)]), segVal);
       ctx.restore();
     });
   }
@@ -1139,9 +1156,9 @@ function updateTooltip() {
     let any = false;
     rec.digital.forEach((d, c) => {
       const v = rec.digitalData[c][idx];
-      if (v || pr.digActive[c]) { any = true; html += `<span class="${v ? '' : 'off'}">${esc(d.name)}<b>${v}</b></span>`; }
+      if (v || pr.digActive[c]) { any = true; html += `<span class="${v ? 'dig-hi' : 'dig-lo'}">${esc(d.name)}<b>${v}</b></span>`; }
     });
-    if (!any) html += '<span class="off">无开关量变位</span>';
+    if (!any) html += '<span class="dig-none">无开关量变位</span>';
     html += '</div>';
   }
   tip.innerHTML = html;
@@ -1227,11 +1244,11 @@ function renderCursor() {
   if (rec.digital.length) {
     const items = rec.digital.map((d, c) => ({ name: d.name, v: (rec.digitalData[c] || [])[ii] ? 1 : 0 }));
     const onN = items.filter((x) => x.v).length;
-    html += `<div class="sec"><div class="sec-title">开关量状态（合 / 动作 ${onN} · 分 / 复归 ${items.length - onN}）</div><div class="dig-grid">`;
+    html += `<div class="sec"><div class="sec-title">开关量状态（<span class="dig-legend-hi">1 / 合·动作 ${onN}</span> · <span class="dig-legend-lo">0 / 分·复归 ${items.length - onN}</span>）</div><div class="dig-grid">`;
     for (const it of items) {
-      html += `<span class="dig-item${it.v ? ' on' : ''}" title="${esc(it.name)}：${it.v ? '1（合 / 动作）' : '0（分 / 复归）'}">${esc(it.name)}<b>${it.v}</b></span>`;
+      html += `<span class="dig-item ${it.v ? 'on' : 'off'}" title="${esc(it.name)}：${it.v ? '1（合 / 动作，绿色）' : '0（分 / 复归，红色）'}">${esc(it.name)}<b>${it.v}</b></span>`;
     }
-    html += `</div><div class="msub">状态取游标时刻所在采样点；1 表示开关量动作（合 / 投入），0 表示复归（分 / 退出）。</div></div>`;
+    html += `</div><div class="msub">状态取游标时刻所在采样点；<b class="dig-legend-hi">绿色 = 1（合 / 动作 / 投入）</b>，<b class="dig-legend-lo">红色 = 0（分 / 复归 / 退出）</b>，波形区跳变处用亮线标出。</div></div>`;
   }
 
   html += `<div class="msub">提示：在波形区移动鼠标时浮窗会显示各通道瞬时值及与游标 A 的时间差 Δt；左侧通道名下方也同步显示游标 A 时刻的瞬时值。</div>`;
@@ -1275,7 +1292,8 @@ function renderDiag() {
 
   // 方向判别卡
   if (dir.applicable || showDir) {
-    html += `<div class="sec"><div class="sec-title">区内 / 区外方向判别</div><div class="dir-card">
+    const isShortIn = dir.method === '短路区内认定';
+    html += `<div class="sec"><div class="sec-title">${isShortIn ? '短路区内认定（方向参考）' : '区内 / 区外方向判别'}</div><div class="dir-card">
       <div class="dc-head"><span class="pill dir ${dirClass(dir.result)}">${esc(dir.label || dir.result || '—')}</span><span class="dc-method">${esc(dir.method || '')}</span></div>
       <div class="dc-basis">${esc(dir.basis || '')}</div>`;
     if (dir.method === '零序功率方向法') {
@@ -1285,10 +1303,10 @@ function renderDiag() {
         <div class="dir-metric"><span>P₀</span><b>${fmtNum(dir.p)}</b></div>
         <div class="dir-metric"><span>Q₀</span><b>${fmtNum(dir.q)}</b></div>
       </div>`;
-    } else if (dir.method === '正序功率方向法') {
+    } else if (isShortIn || dir.method === '正序功率方向法') {
       html += `<div class="dir-metrics">
-        <div class="dir-metric"><span>φ = ∠U₁−∠I₁</span><b>${fmtNum(dir.phi)}°</b></div>
-        <div class="dir-metric"><span>cosφ</span><b>${fmtNum(dir.cos)}</b></div>
+        <div class="dir-metric"><span>φ = ∠U₁−∠I₁（参考）</span><b>${fmtNum(dir.phi)}°</b></div>
+        <div class="dir-metric"><span>cosφ（参考）</span><b>${fmtNum(dir.cos)}</b></div>
         <div class="dir-metric"><span>阻抗角（参考）</span><b>${fmtNum(dir.phi)}°</b></div>
       </div>`;
     }
@@ -1466,8 +1484,19 @@ function judgeZeroLocal(z) {
 // ============================================================================
 // 相位差面板
 // ============================================================================
-function isVoltChannel(a) { return /^V|KV|伏/i.test(String(a.unit || '').trim()); }
-function isCurrChannel(a) { const u = String(a.unit || '').trim().toUpperCase(); return u === 'A' || u === 'KA'; }
+function isCurrChannel(a) {
+  const raw = String(a.name || ''), n = raw.trim().toUpperCase();
+  if (/^I/.test(n) || /电流/.test(raw)) return true;
+  if (/^U|^V/.test(n) || /电压/.test(raw)) return false;
+  const u = String(a.unit || '').trim().toUpperCase();
+  return u === 'A' || u === 'KA' || u === 'MA';
+}
+function isVoltChannel(a) {
+  const raw = String(a.name || ''), n = raw.trim().toUpperCase();
+  if (/^I/.test(n) || /电流/.test(raw)) return false;
+  if (/^U|^V/.test(n) || /电压/.test(raw)) return true;
+  return /^V|KV|伏/i.test(String(a.unit || '').trim());
+}
 
 function ensurePhaseDefaults(src) {
   const rec = state.rec, m = state.mapping || {};
@@ -1787,9 +1816,10 @@ function buildReportHTML() {
     h += `<table class="kv"><tr><td>扰动事件</td><td>t = ${fmtMsPlain(d.event.t1, 2)} ~ ${fmtMsPlain(d.event.t2, 2)} ms（时长 ${fmtNum(d.event.durationMs)} ms）</td><td>稳态分析窗</td><td>t = ${fmtMsPlain(d.analysisWin.t1, 2)} ~ ${fmtMsPlain(d.analysisWin.t2, 2)} ms</td></tr></table>`;
   }
   if (dir.applicable) {
-    h += `<h2>三、区内 / 区外方向判别</h2><table class="kv"><tr><td>判别方法</td><td>${esc(dir.method)}</td><td>结论</td><td><b>${esc(dir.label)}</b>（${esc(dir.result)}）</td></tr><tr><td>依据</td><td colspan="3">${esc(dir.basis)}</td></tr>`;
+    const isShortIn = dir.method === '短路区内认定';
+    h += `<h2>三、${isShortIn ? '短路区内认定（方向参考）' : '区内 / 区外方向判别'}</h2><table class="kv"><tr><td>判别方法</td><td>${esc(dir.method)}</td><td>结论</td><td><b>${esc(dir.label)}</b>（${esc(dir.result)}）</td></tr><tr><td>依据</td><td colspan="3">${esc(dir.basis)}</td></tr>`;
     if (dir.method === '零序功率方向法') h += `<tr><td>特征量</td><td colspan="3">φ₀ = ${fmtNum(dir.phi)}°，cosφ₀ = ${fmtNum(dir.cos)}，P₀ = ${fmtNum(dir.p)}，Q₀ = ${fmtNum(dir.q)}</td></tr>`;
-    if (dir.method === '正序功率方向法') h += `<tr><td>特征量</td><td colspan="3">φ = ∠U₁ − ∠I₁ = ${fmtNum(dir.phi)}°，cosφ = ${fmtNum(dir.cos)}</td></tr>`;
+    if (isShortIn || dir.method === '正序功率方向法') h += `<tr><td>方向参考量</td><td colspan="3">φ = ∠U₁ − ∠I₁ = ${fmtNum(dir.phi)}°，cosφ = ${fmtNum(dir.cos)}（短路不据此判区外）</td></tr>`;
     h += `</table>`;
   }
   h += `<h2>${dir.applicable ? '四' : '三'}、判据与依据</h2><table class="crit"><tr><th>判据项</th><th>实测值</th><th>判定</th></tr>`;

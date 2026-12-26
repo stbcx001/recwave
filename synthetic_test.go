@@ -132,7 +132,7 @@ func TestSyntheticPhaseFaults(t *testing.T) {
 		t.Errorf("D 期望 两相短路/B、C相/区内，得到 %s/%s/%s", a.Diagnosis.Category, a.Diagnosis.FaultPhases, a.Diagnosis.Direction.Result)
 	}
 
-	// (E) 三相短路（非接地）：三相电压跌至 20%，三相电流 400A 对称、滞后电压 70°，反向接线时方向应反转为区外
+	// (E) 三相短路（非接地）：三相电压跌至 20%，三相电流 400A 对称、滞后电压 70°；反向接线时方向角翻转，但短路仍按区内认定
 	mk := func(reverse bool) *Record {
 		return buildSynth("3ph_short", func(th float64, k int) [8]float64 {
 			u := 0.2 * 81.6
@@ -156,8 +156,11 @@ func TestSyntheticPhaseFaults(t *testing.T) {
 		t.Errorf("E 期望 三相短路/区内，得到 %s/%s", e.Diagnosis.Category, e.Diagnosis.Direction.Result)
 	}
 	e2 := AnalyzeRecord(mk(true), nil, Correction{})
-	t.Logf("E(电流反向): dir=%s phi=%.1f", e2.Diagnosis.Direction.Result, e2.Seq.PhiUI)
-	if e2.Diagnosis.Direction.Result != "区外" {
-		t.Errorf("E(反向) 期望 区外，得到 %s", e2.Diagnosis.Direction.Result)
+	t.Logf("E(电流反向): dir=%s method=%s phi=%.1f", e2.Diagnosis.Direction.Result, e2.Diagnosis.Direction.Method, e2.Seq.PhiUI)
+	if e2.Diagnosis.Direction.Result != "区内" || e2.Diagnosis.Direction.Method != "短路区内认定" {
+		t.Errorf("E(反向) 期望短路仍按区内认定，得到 %s / %s", e2.Diagnosis.Direction.Result, e2.Diagnosis.Direction.Method)
+	}
+	if math.Abs(e.Seq.PhiUI-e2.Seq.PhiUI) < 90 {
+		t.Errorf("E(反向) 期望正序方向角翻转约 180°，得到 %.1f → %.1f", e.Seq.PhiUI, e2.Seq.PhiUI)
 	}
 }
